@@ -4,7 +4,7 @@ Covers Rules H6-H9 (team roster generation) and D14 (substitutions).
 """
 from __future__ import annotations
 
-import random
+from roozerball.engine.rng import random
 from dataclasses import dataclass, field
 from typing import List, Optional
 

@@ -5,7 +5,7 @@ injury dice (D6-D10), ball physics, cycle chart, referees.
 """
 from __future__ import annotations
 
-import random
+from roozerball.engine.rng import random
 from typing import NamedTuple, Optional, List
 
 from roozerball.engine.constants import InjuryFace

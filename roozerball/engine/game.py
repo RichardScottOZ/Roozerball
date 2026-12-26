@@ -34,7 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from roozerball.engine import dice
+from roozerball.engine import dice, rng
 from roozerball.engine.ball import Ball
 from roozerball.engine.board import Board, Square
 from roozerball.engine.combat import (
@@ -70,6 +70,16 @@ PHASE_ORDER = [
     Phase.SCORING,
 ]
 MAX_LOG_ENTRIES = 500
+
+# Statuses that keep a figure out for the rest of the match (D7/D8).
+_PERMANENTLY_OUT = (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD)
+# Statuses a figure recovers from by sitting out its timer (D11-D13).
+_RECOVERABLE = (
+    FigureStatus.SHAKEN,
+    FigureStatus.BADLY_SHAKEN,
+    FigureStatus.INJURED,
+    FigureStatus.OUT_OF_CONTENTION,
+)
 BIKER_SCORING_INTERFERENCE_BASE_PENALTY = 3
 BIKER_SCORING_INTERFERENCE_PER_OPPONENT = 3
 # H3: endurance — max play time = toughness + 3; rest 3-6 min
@@ -94,7 +104,13 @@ class Game:
         self,
         home_name: str = "Home",
         visitor_name: str = "Visitor",
+        seed: Optional[int] = None,
     ) -> None:
+        # Deterministic replays: seeding happens before teams are generated
+        # so the same seed reproduces rosters *and* every dice roll.
+        self.seed = seed
+        if seed is not None:
+            rng.seed(seed)
         self.board = Board()
         self.ball = Ball()
         self.penalties = PenaltySystem()
@@ -203,6 +219,7 @@ class Game:
             figure.advance_timers()
 
         messages.extend(self._return_ready_figures())
+        messages.extend(self._manage_substitutions())
 
         if self.time_remaining <= 0:
             if self.current_period >= NUM_PERIODS:
@@ -494,7 +511,9 @@ class Game:
                 for figure in home_figures + visitor_figures:
                     figure.has_fought = True
                     # H3: each combat subtracts 1 min from endurance
-                    figure.endurance_used = getattr(figure, 'endurance_used', 0) + 1
+                    if not figure.is_biker:
+                        figure.endurance_used += 1
+                        figure.update_fatigue()
                 messages.extend(outcome.messages)
                 messages.extend(self._apply_outcome_injuries(outcome))
                 messages.extend(self._apply_combat_penalties(outcome))
@@ -752,23 +771,145 @@ class Game:
             figure.status = FigureStatus.STANDING
 
     def _return_ready_figures(self) -> List[str]:
+        """T1/B16/D13: lineup figures off the track return once timers expire.
+
+        Covers the penalty box and off-track bike repairs. (Previously this
+        skipped every off-field figure because ``is_out_of_play`` is True
+        whenever ``is_on_field`` is False, so nobody ever came back.)
+        """
         messages: List[str] = []
         for figure in self.all_figures():
-            if figure.is_on_field or not figure.is_ready_to_return() or figure.is_out_of_play:
+            if figure.is_on_field or not figure.is_ready_to_return():
                 continue
-            sector_index = 0 if figure.team == TeamSide.HOME else 6
-            for position in range(3):
-                if self.board.place_figure(figure, sector_index, Ring.MIDDLE, position):
-                    figure.status = FigureStatus.STANDING
-                    figure.is_on_field = True
-                    figure.needs_stand_up = False
-                    figure.auto_stand_next_turn = False
-                    # E6: biker entering field moves at min speed
-                    if getattr(figure, 'is_biker', False):
-                        figure.entered_field_this_turn = True
-                    messages.append(f"{figure.name} returns to play.")
-                    break
+            if figure.status in _PERMANENTLY_OUT:
+                continue
+            if not self._place_at_entry(figure):
+                continue
+            if figure.status not in (FigureStatus.SHAKEN, FigureStatus.BADLY_SHAKEN):
+                figure.status = FigureStatus.STANDING
+            figure.is_on_field = True
+            figure.needs_stand_up = False
+            figure.auto_stand_next_turn = False
+            # E6: biker entering field moves at min speed
+            if getattr(figure, 'is_biker', False):
+                figure.entered_field_this_turn = True
+            team = self.team_for_side(figure.team)
+            if figure in team.penalty_box:
+                team.penalty_box.remove(figure)
+            messages.append(f"{figure.name} returns to play.")
         return messages
+
+    def _place_at_entry(self, figure: Any) -> bool:
+        """Place a figure entering from the infield at its team's track access."""
+        sector_index = 0 if figure.team == TeamSide.HOME else 6
+        for ring in (Ring.MIDDLE, Ring.LOWER, Ring.UPPER):
+            for square in self.board.get_sector(sector_index).squares_in_ring(ring):
+                if self.board.place_figure(figure, sector_index, ring, square.position):
+                    return True
+        return False
+
+    # -----------------------------------------------------------------------
+    # D14 substitutions + H3 rest rotation
+    # -----------------------------------------------------------------------
+
+    def _manage_substitutions(self) -> List[str]:
+        """Rest tired or hurt figures and replace figures who are out for good.
+
+        * D13: benched figures recover once their shaken/rest time expires.
+        * D14: an unconscious or dead figure removed from the track is
+          replaced by a substitute of the same type.
+        * D11/H3: a shaken/injured figure, or one at its endurance limit,
+          leaves the track for a same-type substitute when one is ready.
+        Penalised figures are never replaced (B16).
+        """
+        messages: List[str] = []
+        for team in self.teams:
+            for figure in team.bench:
+                if figure.is_ready_to_return() and figure.status in _RECOVERABLE:
+                    figure.status = FigureStatus.STANDING
+
+            for figure in list(team.active_figures):
+                if figure.is_on_field or figure.status not in _PERMANENTLY_OUT:
+                    continue
+                team.active_figures.remove(figure)
+                if figure not in team.injured_out:
+                    team.injured_out.append(figure)
+                substitute = self._find_substitute(team, figure)
+                if substitute is None:
+                    continue
+                team.bench.remove(substitute)
+                team.active_figures.append(substitute)
+                if self._place_at_entry(substitute):
+                    substitute.is_on_field = True
+                    messages.append(f"{substitute.name} comes on for {figure.name}.")
+                else:
+                    substitute.is_on_field = False  # waits for space; returns via T1
+
+            for figure in list(team.figures_on_field()):
+                reason = self._substitution_reason(figure)
+                if reason is None:
+                    continue
+                substitute = self._find_substitute(team, figure)
+                if substitute is None:
+                    continue
+                square = self.board.find_square_of_figure(figure)
+                if square is None:
+                    continue
+                self._remove_from_board(figure)
+                team.substitute(figure, substitute)
+                if reason == "tired":
+                    figure.rest_time = max(figure.rest_time, self._roll_rest_minutes())
+                figure.rest()
+                if not self.board.place_figure(
+                    substitute, square.sector_index, square.ring, square.position
+                ) and not self._place_at_entry(substitute):
+                    substitute.is_on_field = False
+                label = "needs a rest" if reason == "tired" else "leaves to recover"
+                messages.append(f"{figure.name} {label}; {substitute.name} comes on.")
+        return messages
+
+    @staticmethod
+    def _substitution_reason(figure: Any) -> Optional[str]:
+        """Why an on-track figure should be rotated off, or None to keep it."""
+        if getattr(figure, 'is_biker', False):
+            return None
+        busy = (
+            figure.has_ball
+            or figure.is_towed
+            or figure.tow_bar_holder
+            or figure.status == FigureStatus.MAN_TO_MAN
+            or figure.needs_stand_up
+            or figure.is_being_carried
+            or figure.is_carrying is not None
+        )
+        if busy:
+            return None
+        if figure.status in _RECOVERABLE and (figure.shaken_time > 0 or figure.rest_time > 0):
+            return "hurt"
+        if figure.needs_rest:
+            return "tired"
+        return None
+
+    @staticmethod
+    def _find_substitute(team: Team, figure: Any) -> Optional[Any]:
+        """D14: a ready bench figure of the same kind (skater/catcher/biker)."""
+        def kind(f: Any) -> str:
+            return "skater" if f.is_skater else f.figure_type.value
+
+        for candidate in team.bench:
+            if (
+                kind(candidate) == kind(figure)
+                and candidate.is_ready_to_return()
+                and candidate.status not in _PERMANENTLY_OUT
+                and candidate.status not in _RECOVERABLE
+            ):
+                return candidate
+        return None
+
+    @staticmethod
+    def _roll_rest_minutes() -> int:
+        """H3: rest 3-6 minutes (d6, where 1-3 count as 3)."""
+        return max(3, dice.roll_d6())
 
     def _resolve_ball_path(self, visited: Iterable[Dict[str, Any]]) -> List[str]:
         messages: List[str] = []
@@ -902,17 +1043,17 @@ class Game:
                 figure.injuries.append(f"injured_{body_part}")
                 if "arm" in body_part:
                     figure.injuries.append("broken_arm")
-        elif injury_type == "unconscious":
-            figure.status = FigureStatus.UNCONSCIOUS
-            figure.is_on_field = False
+        elif injury_type in ("unconscious", "dead"):
+            figure.status = (
+                FigureStatus.UNCONSCIOUS if injury_type == "unconscious" else FigureStatus.DEAD
+            )
             figure.needs_stand_up = False
             figure.auto_stand_next_turn = False
-            self._remove_from_board(figure)
-        elif injury_type == "dead":
-            figure.status = FigureStatus.DEAD
+            # Drop the ball *before* leaving the board so it lands where the
+            # figure fell rather than defaulting to sector A.
+            if figure.has_ball:
+                messages.extend(self._drop_ball_from_carrier(figure))
             figure.is_on_field = False
-            figure.needs_stand_up = False
-            figure.auto_stand_next_turn = False
             self._remove_from_board(figure)
 
         if figure.has_ball and figure.status != FigureStatus.STANDING:
@@ -976,6 +1117,13 @@ class Game:
         figure = event.figure
         self.turn_penalties.append(event)
         message = self.penalties.enforce_penalty(event)
+        # A penalised ball carrier must give up the ball before leaving the
+        # track, otherwise the ball stays attached to an off-board figure.
+        if figure.has_ball:
+            dropped = self._drop_ball_from_carrier(figure)
+            if dropped:
+                message = " ".join([message, *dropped])
+        figure.is_on_field = False
         self._remove_from_board(figure)
         team = self.team_for_side(figure.team)
         if figure not in team.penalty_box:
@@ -986,6 +1134,15 @@ class Game:
         square = self.board.find_square_of_figure(figure)
         if square is not None:
             square.remove_figure(figure)
+        # Break any links to figures still on the track.
+        if figure.towed_by is not None or figure.is_towed:
+            self._detach_tow_bar(figure)
+        for towed in list(getattr(figure, 'towing', [])):
+            self._detach_tow_bar(towed)
+        partner = figure.man_to_man_partner
+        if partner is not None:
+            partner.end_man_to_man()
+            figure.end_man_to_man()
         figure.sector_index = None
         figure.ring = None
         figure.square_position = None
@@ -1346,18 +1503,12 @@ class Game:
             return  # Towed skaters (on bike) don't deplete endurance
         if not getattr(figure, 'has_moved', False):
             return  # H3: standing still = no endurance loss
-        endurance_used = getattr(figure, 'endurance_used', 0) + 1
-        figure.endurance_used = endurance_used
-        toughness = getattr(figure, 'base_toughness', 7)
-        max_endurance = toughness + 3
-        if endurance_used > max_endurance:
-            # -1 per block exceeded
-            blocks = endurance_used - max_endurance
-            penalty = -blocks
-            figure.speed_mod = min(0, getattr(figure, 'speed_mod', 0) + penalty)
-            figure.skill_mod = min(0, getattr(figure, 'skill_mod', 0) + penalty)
-            figure.combat_mod = min(0, getattr(figure, 'combat_mod', 0) + penalty)
-            figure.toughness_mod = min(0, getattr(figure, 'toughness_mod', 0) + penalty)
+        if getattr(figure, 'is_biker', False):
+            return  # H3: bikers do not need to rest
+        figure.endurance_used += 1
+        # The penalty is recomputed from endurance_used (not added to the
+        # stat modifiers), so it can no longer compound every move.
+        figure.update_fatigue()
 
     # -----------------------------------------------------------------------
     # Tow bar helpers (E9-E14)
@@ -1838,9 +1989,8 @@ class Game:
         """F25: Optionally place a random obstacle. Disabled by default."""
         if not getattr(self, '_random_obstacles_enabled', False):
             return []
-        import random as _rng  # local: only used when feature is enabled
-        sector = _rng.randint(0, 11)
-        ring = _rng.choice([Ring.LOWER, Ring.MIDDLE, Ring.UPPER])
+        sector = rng.random.randint(0, 11)
+        ring = rng.random.choice([Ring.LOWER, Ring.MIDDLE, Ring.UPPER])
         sq = self.board.get_square(sector, ring, 0)
         sq.has_obstacle = True
         sq.obstacle_type = 'random'

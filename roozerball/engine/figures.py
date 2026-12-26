@@ -85,7 +85,9 @@ class Figure:
     is_carrying: Optional[Any] = field(default=None, repr=False)
 
     # Endurance (H3)
-    endurance_used: int = 0       # minutes of play used this game
+    endurance_used: int = 0       # minutes of play used since last rest
+    fatigue_penalty: int = 0      # H3: -1 per endurance block exceeded (kept
+                                  # separate from *_mod so it never compounds)
 
     # Goal tending (A11)
     goal_screen_lap: Optional[int] = None   # lap count when screen was set up
@@ -111,21 +113,49 @@ class Figure:
             return -2
         return 0
 
+    def _total_penalty(self) -> int:
+        return self._status_penalty() - self.fatigue_penalty
+
     @property
     def speed(self) -> int:
-        return max(0, self.base_speed + self.speed_mod + self._status_penalty())
+        return max(0, self.base_speed + self.speed_mod + self._total_penalty())
 
     @property
     def skill(self) -> int:
-        return max(0, self.base_skill + self.skill_mod + self._status_penalty())
+        return max(0, self.base_skill + self.skill_mod + self._total_penalty())
 
     @property
     def combat(self) -> int:
-        return max(0, self.base_combat + self.combat_mod + self._status_penalty())
+        return max(0, self.base_combat + self.combat_mod + self._total_penalty())
 
     @property
     def toughness(self) -> int:
-        return max(0, self.base_toughness + self.toughness_mod + self._status_penalty())
+        return max(0, self.base_toughness + self.toughness_mod + self._total_penalty())
+
+    # -- Endurance (H3) --
+    @property
+    def max_endurance(self) -> int:
+        """H3: maximum playing time = Toughness + 3 minutes."""
+        return self.base_toughness + 3
+
+    def update_fatigue(self) -> None:
+        """H3: -1 to all stats once past the limit, -1 more per extra block.
+
+        Derived from ``endurance_used`` each time, so it never stacks.
+        """
+        limit = self.max_endurance
+        over = self.endurance_used - limit
+        self.fatigue_penalty = 0 if over <= 0 else 1 + (over - 1) // limit
+
+    @property
+    def needs_rest(self) -> bool:
+        """True once the figure has reached its H3 endurance limit."""
+        return self.endurance_used >= self.max_endurance
+
+    def rest(self) -> None:
+        """Clear endurance after an H3 rest off the track."""
+        self.endurance_used = 0
+        self.fatigue_penalty = 0
 
     # -- Type checks --
     @property
@@ -281,12 +311,19 @@ class Biker(Figure):
     def speed(self) -> int:
         if self.feet_down or self.cycle_destroyed:
             return 4 if self.is_dismounted else (3 if not self.cycle_badly_damaged else 2)
-        base = self.max_bike_speed + self.speed_mod + self._status_penalty()
+        base = self.max_bike_speed + self.speed_mod + self._total_penalty()
         tow_penalty = len(self.towing)
         # E6: entering field / starting from standstill: max move is 2
         if self.entered_field_this_turn:
             return BIKE_MIN_SPEED
         return max(BIKE_MIN_SPEED, min(BIKE_MAX_SPEED, base - tow_penalty))
+
+    @property
+    def needs_rest(self) -> bool:
+        return False  # H3: bikers do not need to rest
+
+    def update_fatigue(self) -> None:
+        self.fatigue_penalty = 0  # H3: bikers do not tire
 
     @property
     def can_score(self) -> bool:

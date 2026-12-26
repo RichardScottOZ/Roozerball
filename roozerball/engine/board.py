@@ -66,31 +66,46 @@ class Square:
         return (self.capacity - self.occupied_slots) >= needed
 
     def figures_in_square(self) -> List[Any]:
-        return [s.figure for s in self.slots if s.figure is not None]
+        """Distinct figures in the square (a biker spans 2 slots but is listed once)."""
+        seen: set = set()
+        figures: List[Any] = []
+        for slot in self.slots:
+            figure = slot.figure
+            if figure is not None and id(figure) not in seen:
+                seen.add(id(figure))
+                figures.append(figure)
+        return figures
 
     def team_figures(self, team_side: TeamSide) -> List[Any]:
         return [f for f in self.figures_in_square()
                 if getattr(f, 'team', None) == team_side]
 
+    def _upright_slots(self, team_side: Optional[TeamSide] = None) -> int:
+        """Slots held by upright figures (C6 control is by share of the square,
+        so a bike counts for the 2 slots it covers)."""
+        return sum(
+            1 for s in self.slots
+            if s.figure is not None
+            and getattr(s.figure, 'status', None) in (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN)
+            and (team_side is None or getattr(s.figure, 'team', None) == team_side)
+        )
+
     def _upright_team_count(self, team_side: TeamSide) -> int:
-        return sum(1 for f in self.team_figures(team_side)
-                   if getattr(f, 'status', None) in
-                   (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN))
+        return self._upright_slots(team_side)
 
     def is_controlled_by(self, team_side: TeamSide) -> bool:
         """Rule C6: >50% upright figures = control."""
-        total = sum(1 for f in self.figures_in_square()
-                    if getattr(f, 'status', None) in
-                    (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN))
+        total = self._upright_slots()
         if total == 0:
             return False
-        return self._upright_team_count(team_side) / total > 0.5
+        return self._upright_slots(team_side) / total > 0.5
 
     def is_controlled_by_active(self, team_side: TeamSide) -> bool:
         """Rule I1 variant: only count moved/coned figures for control check."""
-        moved = [f for f in self.figures_in_square()
-                 if getattr(f, 'has_moved', True)  # default True → count
-                 and getattr(f, 'status', None) in (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN)]
+        moved = [s.figure for s in self.slots
+                 if s.figure is not None
+                 and getattr(s.figure, 'has_moved', True)  # default True → count
+                 and getattr(s.figure, 'status', None) in (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN)]
         if not moved:
             return False
         team_moved = sum(1 for f in moved if getattr(f, 'team', None) == team_side)

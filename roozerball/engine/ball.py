@@ -4,7 +4,7 @@ Covers Rules A5-A10, C13-C19, D24-D31 (cannon firing, movement, fielding, hot ba
 """
 from __future__ import annotations
 
-import random
+from roozerball.engine.rng import random
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, NamedTuple, TYPE_CHECKING
 

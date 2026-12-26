@@ -167,9 +167,52 @@ Each version is a shippable increment. Version numbers continue from `pyproject.
 
 ## 5. Suggested order of the first PRs on this branch
 
-1. `Game(seed)` and the simulation/invariant test, which captures today's broken metrics as failing tests.
-2. Endurance and return-to-play fixes (biggest single impact on how a match feels).
+1. ✅ `Game(seed)` and the simulation/invariant test, which captures today's broken metrics as failing tests.
+2. ✅ Endurance and return-to-play fixes (biggest single impact on how a match feels).
 3. Alternate the attacker side, enforce the F1 activation check, and handle the missed-shot bounce.
 4. Swoop targeting across squares, plus incline bonus in movement.
 5. Packaging, ruff and CI.
 6. Bridge: stdio IPC and Python discovery.
+
+---
+
+## 6. Progress log
+
+### PR 1–2: seeded dice, simulation tests, fatigue and return-to-play
+
+**What changed**
+
+- **Seeded dice.** New [rng.py](../roozerball/engine/rng.py) holds one shared engine `random.Random`.
+  - `dice`, `ball`, `team` and `game` use it.
+  - `Game(seed=…)` replays a match exactly, rosters included.
+  - GUI particle effects no longer disturb the dice sequence.
+- **Fatigue (H3).**
+  - New `Figure.fatigue_penalty` field, recomputed from `endurance_used`: −1 once past the limit, −1 more per extra Toughness+3 block. It no longer compounds into `speed_mod` and friends.
+  - Bikers are exempt, as the rules say.
+- **Rest and substitutions (H3/D11/D14).** Each clock phase:
+  - On-track figures at their endurance limit, or shaken/injured, swap with a ready same-type bench figure. Tired figures rest 3–6 minutes, and benched figures recover when their timers run out.
+  - Unconscious/dead figures move to `injured_out` and a substitute comes on.
+  - Penalised figures are still never replaced (B16).
+- **Return to play (B16/D13).**
+  - Penalty-box and repaired-bike figures now return when their time is served. They are taken out of `team.penalty_box` and placed at their team's track access.
+- **Ball and links on removal.**
+  - A penalised or knocked-out carrier drops the ball *before* leaving the board.
+  - Removal also breaks tow-bar and man-to-man links.
+- **Bikers counted twice.** `Square.figures_in_square()` listed each biker twice (once per slot), so bikers joined brawls twice. It now lists distinct figures. Square control still counts slots, so a bike counts for the half-square it covers.
+- **New [test_simulation.py](../tests/test_simulation.py)** (15 tests):
+  - full seeded matches with invariants checked every turn
+  - determinism
+  - speed in the last quarter ≥ 80 % of the first
+  - fatigue, rotation, return-to-play and replacement unit tests
+  - an `expectedFailure` test that tracks the swoop bug
+
+**Measured effect (60 seeded matches)**
+
+| Metric | Before | After |
+|---|---|---|
+| Avg skater speed, quarters 1→4 | 4.2 → 3.0 → 1.4 → 0.7 | **5.3 → 5.3 → 5.3 → 5.4** |
+| Fewest figures on the field during a match (avg) | as low as 16 | **20** |
+| Rest substitutions per match | 0 | ~21 |
+
+> [!WARNING]
+> **Goals per match fell from 1.4 to ~0.1.** An A/B test with fatigue switched off entirely gives the same ~0.1. The old scoring rate was a side effect of exhausted figures crawling into the goal sector late in the match. The real bottleneck is that the ball almost never reaches a skater: about 2 fields, 1.4 hand-offs and 0 activations per match, because the ball moves a whole *sector* per speed point (bug #9). That is the next fix to make, together with the F1 activation check (bug #4).
