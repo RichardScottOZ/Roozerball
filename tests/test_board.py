@@ -232,6 +232,13 @@ class TestInclineBonus(unittest.TestCase):
         bonus = self.board.calculate_incline_bonus([-1, 1])
         self.assertEqual(bonus, 0)
 
+    def test_squares_in_range_applies_downhill_bonus(self):
+        """Rule C10 (Example X4): Speed-5 skater in Upper ring dropping to Floor gains +5 MP."""
+        start = self.board.get_square(0, Ring.UPPER, 0)
+        reachable = {sq.sector_index for sq, _ in self.board.squares_in_range(start, 5) if sq.ring == Ring.FLOOR}
+        # Staying flat only reaches sector 5; consecutive downhill reaches 3 drops + 7 flat = sector 7!
+        self.assertIn(7, reachable)
+
 
 class TestBoardAdjacentSquares(unittest.TestCase):
     def setUp(self):

@@ -105,12 +105,16 @@ class Game:
         home_name: str = "Home",
         visitor_name: str = "Visitor",
         seed: Optional[int] = None,
+        endurance_enabled: bool = True,
+        auto_substitutions: bool = True,
     ) -> None:
         # Deterministic replays: seeding happens before teams are generated
         # so the same seed reproduces rosters *and* every dice roll.
         self.seed = seed
         if seed is not None:
             rng.seed(seed)
+        self.endurance_enabled = endurance_enabled
+        self.auto_substitutions = auto_substitutions
         self.board = Board()
         self.ball = Ball()
         self.penalties = PenaltySystem()
@@ -254,14 +258,19 @@ class Game:
         elif self.ball.carrier is not None:
             messages.append(f"Ball controlled by {self.ball.carrier.name}.")
         else:
+            was_dropped = self.ball.is_dropped
             visited = self.ball.move_ball()
             if visited:
                 messages.append(
                     f"Ball rolls through {len(visited)} squares at speed {self.ball.speed} on {self.ball.ring.name.lower()}."
                 )
-            messages.extend(self._resolve_ball_path(visited))
-            # F14: loose ball pickup — figures in ball's path may use action to pick up
-            if self.ball.state in (BallState.ON_TRACK,) and self.ball.carrier is None:
+            messages.extend(self._resolve_ball_path(visited, is_loose_dropped=was_dropped))
+            # F14: loose ball pickup — only for dropped/previously-fielded loose balls (Rule A6, C19)
+            if (
+                self.ball.state == BallState.ON_TRACK
+                and self.ball.carrier is None
+                and (was_dropped or self.ball.is_dropped or self.ball.fielding_team is not None)
+            ):
                 ball_sq = self.board.get_square(
                     self.ball.sector_index, self.ball.ring, self.ball.position
                 )
@@ -269,6 +278,13 @@ class Game:
                     if self.ball.carrier is not None:
                         break
                     messages.extend(self._try_loose_ball_pickup(fig, ball_sq))
+            # C18/A10: a dropped ball that reached the gutter without being picked up dies
+            if (
+                self.ball.carrier is None
+                and self.ball.state == BallState.ON_TRACK
+                and (was_dropped or self.ball.ring == Ring.FLOOR or self.ball.speed <= 0)
+            ):
+                self.ball.declare_dead()
             self.penalties.update_referee_positions(self.ball.sector_index)
             if self.ball.state == BallState.DEAD:
                 messages.append("Ball is dead; teams hold their places for the next cannon blast.")
@@ -332,6 +348,13 @@ class Game:
             if figure.status == FigureStatus.FALLEN and not getattr(figure, "needs_stand_up", False):
                 figure.needs_stand_up = True
             if getattr(figure, "needs_stand_up", False):
+                # Rule F13: fallen ball carrier may hand off instead of standing
+                if figure.has_ball:
+                    handoff_msgs = self._check_handoff_opportunity(figure)
+                    if handoff_msgs:
+                        messages.extend(handoff_msgs)
+                        figure.has_moved = True
+                        continue
                 messages.extend(self._attempt_stand(figure))
                 continue
 
@@ -401,9 +424,17 @@ class Game:
                     # F21-F24: obstacle skill check on entering square
                     messages.extend(self._check_obstacle_entry(figure, destination))
 
-                # F11: hand-off opportunity when ball carrier reaches a teammate
+                # F11: hand-off opportunity when ball carrier reaches a teammate,
+                # or when a teammate skater reaches a coned/fallen catcher carrier
                 if figure.has_ball:
                     messages.extend(self._check_handoff_opportunity(figure))
+                elif (
+                    getattr(figure, 'is_skater', False)
+                    and self.ball.carrier is not None
+                    and getattr(self.ball.carrier, 'team', None) == getattr(figure, 'team', None)
+                    and (getattr(self.ball.carrier, 'has_moved', False) or getattr(self.ball.carrier, 'is_fallen', False))
+                ):
+                    messages.extend(self._check_handoff_opportunity(self.ball.carrier))
                 # H3: track endurance
                 self._advance_endurance(figure)
 
@@ -426,92 +457,144 @@ class Game:
             self._record_messages(messages)
             return PhaseResult(Phase.COMBAT, messages)
 
-        # G39-G40: resolve swoops BEFORE regular brawls
+        # G37-G43: resolve swoops BEFORE regular brawls (across rings: swooper is one ring above target)
         swooped_squares: set = set()
         for sector_index in self.board.get_initiative_order(self.current_initiative_sector):
+            sector = self.board.get_sector(sector_index)
             for square in self.board.squares_in_initiative_order(sector_index):
-                if id(square) in swooped_squares:
+                if square.ring.value <= Ring.FLOOR.value or square.ring == Ring.CANNON:
                     continue
-                for figure in square.figures_in_square():
+                lower_ring = Ring(square.ring.value - 1)
+                lower_squares = [
+                    tsq for tsq in sector.squares_in_ring(lower_ring)
+                    if id(tsq) not in swooped_squares
+                    and self.board.are_in_base_to_base_contact(square, tsq)
+                ]
+                if not lower_squares:
+                    continue
+
+                for figure in list(square.figures_in_square()):
+                    if not figure.can_fight or getattr(figure, 'opted_out_of_combat', False):
+                        continue
                     if getattr(figure, 'swooped_this_turn', False):
                         continue
+                    if getattr(figure, 'is_biker', False) or getattr(figure, 'is_towed', False):
+                        continue
                     moved_from = getattr(figure, 'moved_from_ring', None)
-                    if moved_from is None:
-                        continue
-                    if moved_from.value <= square.ring.value:
-                        continue  # didn't move down
-                    if getattr(figure, 'is_towed', False):
-                        continue
-                    # Find an opponent in the square
-                    opponents = [
-                        f for f in square.figures_in_square()
-                        if f is not figure and getattr(f, 'team', None) != getattr(figure, 'team', None)
-                        and getattr(f, 'is_standing', False)
-                    ]
-                    if not opponents:
+                    if moved_from is None or moved_from.value <= square.ring.value:
+                        continue  # G39: must have moved down at least 1 ring
+                    # AI doesn't make its own ball carrier dive-tackle and auto-fall
+                    is_human_controlled = (
+                        self.human_combat_target_callback is not None
+                        and getattr(figure, 'team', None) == TeamSide.HOME
+                    )
+                    if figure.has_ball and not is_human_controlled:
                         continue
 
-                    # G42: check for man-to-man pair in the square
-                    m2m_figures = [
-                        f for f in square.figures_in_square()
-                        if f is not figure
-                        and getattr(f, 'status', None) == FigureStatus.MAN_TO_MAN
-                    ]
-                    if len(m2m_figures) >= 2:
-                        messages.extend(
-                            self._resolve_swoop_vs_m2m_pair(figure, m2m_figures, square))
-                        swooped_squares.add(id(square))
+                    for target_sq in lower_squares:
+                        if id(target_sq) in swooped_squares:
+                            continue
+                        # G42: check for man-to-man pair in the target square below
+                        m2m_figures = [
+                            f for f in target_sq.figures_in_square()
+                            if f is not figure
+                            and getattr(f, 'status', None) == FigureStatus.MAN_TO_MAN
+                        ]
+                        if len(m2m_figures) >= 2 and any(
+                            getattr(f, 'team', None) != getattr(figure, 'team', None) for f in m2m_figures
+                        ):
+                            # Only swoop m2m pair if human chose it (avoids AI friendly fire)
+                            if is_human_controlled:
+                                chosen = self.human_combat_target_callback(figure, m2m_figures)
+                                if chosen is not None:
+                                    messages.extend(
+                                        self._resolve_swoop_vs_m2m_pair(figure, m2m_figures, target_sq)
+                                    )
+                                    swooped_squares.add(id(target_sq))
+                                    break
+                            continue
+
+                        opponents = [
+                            f for f in target_sq.figures_in_square()
+                            if f is not figure
+                            and getattr(f, 'team', None) != getattr(figure, 'team', None)
+                            and getattr(f, 'is_standing', False)
+                            and (is_human_controlled or not getattr(f, 'is_biker', False))
+                        ]
+                        if not opponents:
+                            continue
+
+                        target = None
+                        if is_human_controlled:
+                            target = self.human_combat_target_callback(figure, opponents)
+                        if target is None:
+                            # AI prioritises swooping the enemy ball carrier, else highest combat
+                            target = max(
+                                opponents,
+                                key=lambda f: (getattr(f, 'has_ball', False), getattr(f, 'combat', 0)),
+                            )
+                        valid, _ = validate_swoop(figure, target, board=self.board)
+                        if not valid:
+                            continue
+                        outcome = resolve_swoop(figure, target, board=self.board)
+                        figure.swooped_this_turn = True
+                        figure.has_fought = True
+                        target.has_fought = True
+                        if self.endurance_enabled:
+                            for participant in (figure, target):
+                                if not getattr(participant, 'is_biker', False):
+                                    participant.endurance_used += 1
+                                    participant.update_fatigue()
+                        swooped_squares.add(id(target_sq))  # G40: one swoop per square per turn
+                        messages.extend(outcome.messages)
+                        messages.extend(self._apply_outcome_injuries(outcome))
+                        messages.extend(self._apply_combat_penalties(outcome))
+                        messages.extend(self._handle_dropped_balls(square))
+                        messages.extend(self._handle_dropped_balls(target_sq))
+                        if getattr(target, 'is_biker', False):
+                            messages.extend(self._apply_biker_combat_consequences(target, outcome))
+                        if getattr(figure, 'is_biker', False):
+                            messages.extend(self._apply_biker_combat_consequences(figure, outcome))
                         break
-
-                    # Select swoop target — human callback or AI default
-                    target = None
-                    if (self.human_combat_target_callback is not None
-                            and getattr(figure, 'team', None) == TeamSide.HOME):
-                        target = self.human_combat_target_callback(figure, opponents)
-                    if target is None:
-                        target = max(opponents, key=lambda f: getattr(f, 'combat', 0))
-                    valid, reason = validate_swoop(figure, target, board=self.board)
-                    if not valid:
-                        continue
-                    outcome = resolve_swoop(figure, target, board=self.board)
-                    figure.swooped_this_turn = True
-                    figure.has_fought = True
-                    target.has_fought = True
-                    swooped_squares.add(id(square))  # G40: one swoop per square per turn
-                    messages.extend(outcome.messages)
-                    messages.extend(self._apply_outcome_injuries(outcome))
-                    messages.extend(self._apply_combat_penalties(outcome))
-                    messages.extend(self._handle_dropped_balls(square))
-                    # Check biker combat consequences
-                    if getattr(target, 'is_biker', False):
-                        messages.extend(self._apply_biker_combat_consequences(target, outcome))
-                    if getattr(figure, 'is_biker', False):
-                        messages.extend(self._apply_biker_combat_consequences(figure, outcome))
-                    break  # one swoop per square
 
         for sector_index in self.board.get_initiative_order(self.current_initiative_sector):
             for square in self.board.squares_in_initiative_order(sector_index):
-                home_figures = self._fight_ready_figures(square, TeamSide.HOME)
-                visitor_figures = self._fight_ready_figures(square, TeamSide.VISITOR)
-
-                # G13: filter out figures that opted out of combat
-                home_figures = [f for f in home_figures if not getattr(f, 'opted_out_of_combat', False)]
-                visitor_figures = [f for f in visitor_figures if not getattr(f, 'opted_out_of_combat', False)]
-
-                # I1: skip figures that haven't moved (unconed) from blocking/control
-                home_figures = [f for f in home_figures if getattr(f, 'has_moved', False) or not getattr(f, 'is_standing', False)]
-                visitor_figures = [f for f in visitor_figures if getattr(f, 'has_moved', False) or not getattr(f, 'is_standing', False)]
+                home_figures = [
+                    f for f in self._fight_ready_figures(square, TeamSide.HOME)
+                    if not getattr(f, 'opted_out_of_combat', False)
+                    and not getattr(f, 'is_biker', False)
+                ]
+                visitor_figures = [
+                    f for f in self._fight_ready_figures(square, TeamSide.VISITOR)
+                    if not getattr(f, 'opted_out_of_combat', False)
+                    and not getattr(f, 'is_biker', False)
+                ]
 
                 if not home_figures or not visitor_figures:
                     continue
 
-                # G12: AI picks highest-combat opponent as target; all in b2b join
-                # Determine attacker/defender by initiative
-                outcome = resolve_brawl(home_figures, visitor_figures, board=self.board)
-                for figure in home_figures + visitor_figures:
+                # Rule G12: Determine attacker side by slot initiative order within the square
+                # (moving figures entering the square initiate ahead of stationary defenders).
+                eligible_ids = {id(f) for f in home_figures + visitor_figures}
+                slot_ordered = [
+                    slot.figure for slot in square.slots
+                    if slot.figure is not None and id(slot.figure) in eligible_ids
+                ]
+                moving_ordered = [f for f in slot_ordered if getattr(f, 'has_moved', False)]
+                initiator = (
+                    moving_ordered[0] if moving_ordered
+                    else (slot_ordered[0] if slot_ordered else home_figures[0])
+                )
+                if initiator.team == TeamSide.HOME:
+                    attackers, defenders = home_figures, visitor_figures
+                else:
+                    attackers, defenders = visitor_figures, home_figures
+
+                outcome = resolve_brawl(attackers, defenders, board=self.board)
+                for figure in attackers + defenders:
                     figure.has_fought = True
                     # H3: each combat subtracts 1 min from endurance
-                    if not figure.is_biker:
+                    if self.endurance_enabled and not figure.is_biker:
                         figure.endurance_used += 1
                         figure.update_fatigue()
                 messages.extend(outcome.messages)
@@ -520,7 +603,7 @@ class Game:
                 messages.extend(self._handle_dropped_balls(square))
 
                 # E22-E26: check if any biker was involved
-                for figure in home_figures + visitor_figures:
+                for figure in attackers + defenders:
                     if getattr(figure, 'is_biker', False):
                         messages.extend(self._apply_biker_combat_consequences(figure, outcome))
 
@@ -537,23 +620,55 @@ class Game:
         self._record_messages(messages)
         return PhaseResult(Phase.COMBAT, messages)
 
+    def _scoring_distance(self, square: Square, attacking_team: TeamSide) -> Optional[int]:
+        """Rule F1/F3: Return distance (0..2) if *square* touches the scoring line
+        for *attacking_team*'s target goal, or None if not a legal scoring square."""
+        goal_sector = self.goal_sector_for_team(attacking_team)
+        if square.sector_index != goal_sector:
+            return None
+        target_goal_side = self.opponent_side(attacking_team)
+        if square.ring == Ring.UPPER and square.is_goal and square.goal_side == target_goal_side:
+            return 0
+        if square.ring == Ring.MIDDLE and square.position == 1:
+            return 1
+        if square.ring == Ring.LOWER and square.position in (0, 1):
+            return 2
+        return None
+
+    def _count_blocking_defenders(self, shooter_square: Square, shooter_team: TeamSide) -> int:
+        """Rule F3/F7: Count standing opponents in shooter's square and in squares
+        between shooter and the goal along the scoring line."""
+        sector = self.board.get_sector(shooter_square.sector_index)
+        count = 0
+        for sq in sector.all_squares():
+            if sq.ring == Ring.CANNON or sq.ring.value < shooter_square.ring.value:
+                continue
+            if sq is shooter_square or (sq.ring == Ring.UPPER and sq.is_goal) or (
+                sq.ring == Ring.MIDDLE and sq.position == 1
+            ):
+                count += sum(
+                    1 for opp in sq.figures_in_square()
+                    if opp.team != shooter_team and opp.is_standing
+                )
+        return count
+
     def execute_scoring_phase(self) -> PhaseResult:
         messages: List[str] = self._enforce_biker_ball_handling()
 
         for figure in self.all_figures():
-            if not figure.has_ball or not figure.can_score:
+            if not figure.has_ball or not figure.can_score or figure.has_scored_attempt:
+                continue
+            # Rule F1: Ball MUST be activated for the shooter's team before attempting to score
+            if not self.ball.is_activated or self.ball.activation_team != figure.team:
                 continue
             square = self.board.find_square_of_figure(figure)
             if square is None:
                 continue
-            target_goal_side = self.opponent_side(figure.team)
-            if not square.is_goal or square.goal_side != target_goal_side:
+            distance = self._scoring_distance(square, figure.team)
+            if distance is None:
                 continue
 
-            standing_opponents = len([
-                opp for opp in square.figures_in_square()
-                if opp.team != figure.team and opp.is_standing
-            ])
+            standing_opponents = self._count_blocking_defenders(square, figure.team)
 
             # Human scoring callback — let the player decide whether to shoot
             if (self.human_scoring_callback is not None
@@ -562,7 +677,7 @@ class Game:
                 modifiers = calculate_scoring_modifiers(
                     figure,
                     standing_opponents=standing_opponents,
-                    distance=0,
+                    distance=distance,
                 )
                 if not self.human_scoring_callback(figure, modifiers):
                     messages.append(
@@ -570,14 +685,22 @@ class Game:
                     )
                     continue
 
+            figure.has_scored_attempt = True
             messages.append(
                 f"--- Scoring attempt: {figure.name} ({figure.team.value}) "
-                f"in goal square (opponents in square: {standing_opponents}) ---"
+                f"in goal sector (distance: {distance}, defenders blocking: {standing_opponents}) ---"
             )
+            # Rule F6: Broken arm automatically drops ball before shooting
+            if 'broken_arm' in getattr(figure, 'injuries', []):
+                messages.append(f"{figure.name} has a broken arm and drops the ball before shooting!")
+                messages.extend(self._drop_ball_from_carrier(figure))
+                continue
+
             scoring_attempt = attempt_score(
                 shooter=figure,
                 standing_opponents=standing_opponents,
-                distance=0,
+                distance=distance,
+                ball_activated=self.ball.is_activated,
             )
             messages.extend(scoring_attempt.messages)
             offense_penalties = [
@@ -606,10 +729,38 @@ class Game:
                 self.field_reset_pending = True
             elif negated:
                 messages.append(negation_message)
-            elif scoring_attempt.missed_shot_result and scoring_attempt.missed_shot_result.dead_ball:
                 self.ball.declare_dead()
                 self.field_reset_pending = True
-                messages.append("Missed shot creates a dead ball.")
+            elif scoring_attempt.missed_shot_result is not None:
+                miss = scoring_attempt.missed_shot_result
+                if miss.dead_ball:
+                    self.ball.declare_dead()
+                    self.field_reset_pending = True
+                    messages.append("Missed shot creates a dead ball.")
+                else:
+                    # Rule F8-F9: Missed shot bounces left or right of the red line;
+                    # shooter loses ball, nearby figures with an action may try to pick it up,
+                    # otherwise it rolls downhill to the gutter next turn.
+                    bounce_dir = miss.bounce_direction or "left"
+                    bounce_pos = 2 if bounce_dir == "left" else 1
+                    goal_sector = square.sector_index
+                    self.ball.drop()
+                    figure.drop_ball()
+                    self.ball.sector_index = goal_sector
+                    self.ball.ring = Ring.UPPER
+                    self.ball.position = bounce_pos
+                    self.ball.update_temperature()
+                    bounce_sq = self.board.get_square(goal_sector, Ring.UPPER, bounce_pos)
+                    messages.append(
+                        f"Missed shot bounces {bounce_dir} into sector "
+                        f"{self.board.get_sector(goal_sector).name} upper[{bounce_pos}]."
+                    )
+                    for candidate in bounce_sq.figures_in_square():
+                        if candidate is figure:
+                            continue
+                        if self.ball.carrier is not None:
+                            break
+                        messages.extend(self._try_loose_ball_pickup(candidate, bounce_sq))
 
         if self.field_reset_pending:
             messages.append(self._reset_field("Scoring/dead-ball reset"))
@@ -642,32 +793,123 @@ class Game:
 
         if figure.has_ball:
             goal_sector = self.goal_sector_for_team(figure.team)
+            # Rule A7: Catchers cannot score — advance into a new sector and
+            # meet a teammate skater in base-to-base contact to hand off!
+            if getattr(figure, 'is_catcher', False):
+                skater_squares = [
+                    sq for sq in (
+                        self.board.find_square_of_figure(f)
+                        for f in self.team_for_side(figure.team).figures_on_field()
+                        if f.is_skater and f.is_standing
+                    )
+                    if sq is not None
+                ]
+                moving_opts = [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
+                return max(
+                    moving_opts,
+                    key=lambda square: (
+                        any(self.board.are_in_base_to_base_contact(square, tsq) for tsq in skater_squares),
+                        self.board.sector_distance(current_square.sector_index, square.sector_index),
+                        square.ring == Ring.MIDDLE,
+                    ),
+                )
+
+            # Rule A8/F1: Skater with UNACTIVATED ball must keep advancing
+            # sectors to complete the activation lap before stopping at goal!
+            def _activates_on(sq: Square) -> bool:
+                if self.ball.is_activated and self.ball.activation_team == figure.team:
+                    return True
+                steps = self.board.sector_distance(current_square.sector_index, sq.sector_index)
+                return (self.ball.carried_sector_progress + steps) >= 12
+
+            if not any(_activates_on(sq) for sq in reachable):
+                moving_opts = [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
+                return max(
+                    moving_opts,
+                    key=lambda square: (
+                        self.board.sector_distance(current_square.sector_index, square.sector_index),
+                        square.ring in (Ring.LOWER, Ring.MIDDLE),
+                    ),
+                )
+
+            # Ball is (or becomes) activated! Head for a legal scoring square.
+            # Rule B2: don't stay a 3rd stationary turn in the goal sector.
+            must_leave_goal = (
+                current_square.sector_index == goal_sector
+                and self.ball.stationary_goal_turns >= 2
+            )
+            candidates = (
+                [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
+                if must_leave_goal else reachable
+            )
             return max(
-                reachable,
+                candidates,
                 key=lambda square: (
-                    square.sector_index == goal_sector,
-                    square.ring == Ring.UPPER,
+                    _activates_on(square) and self._scoring_distance(square, figure.team) == 0,
+                    _activates_on(square) and self._scoring_distance(square, figure.team) is not None,
+                    _activates_on(square),
                     -self.board.sector_distance(square.sector_index, goal_sector),
-                    square.ring.value,
+                    square.ring == Ring.UPPER,
                 ),
             )
 
         if self.ball.carrier is None and self.ball.state in (BallState.IN_CANNON, BallState.ON_TRACK) and figure.can_field_ball:
+            target_ring = Ring.UPPER if self.ball.ring == Ring.CANNON else self.ball.ring
+            # Aim slightly clockwise ahead of the ball's clockwise travel
+            lead_sectors = min(4, max(1, self.ball.speed // 4))
+            intercept_sector = (self.ball.sector_index - lead_sectors) % 12
             return min(
                 reachable,
                 key=lambda square: (
-                    self._sector_gap(square.sector_index, self.ball.sector_index),
-                    abs(square.ring.value - self.ball.ring.value),
-                    -square.ring.value,
+                    abs(square.ring.value - target_ring.value),
+                    self._sector_gap(square.sector_index, intercept_sector),
                 ),
             )
+
+        # Teammate skater helps a catcher ball carrier by moving to receive a hand-off
+        carrier = self.ball.carrier
+        if (
+            carrier is not None
+            and getattr(carrier, 'team', None) == figure.team
+            and getattr(carrier, 'is_catcher', False)
+            and getattr(figure, 'is_skater', False)
+        ):
+            carrier_sq = self.board.find_square_of_figure(carrier)
+            if carrier_sq is not None:
+                return max(
+                    reachable,
+                    key=lambda square: (
+                        self.board.are_in_base_to_base_contact(square, carrier_sq),
+                        -self._sector_gap(square.sector_index, self.board.next_sector(carrier_sq.sector_index)),
+                    ),
+                )
+
+        # Defense / swoop setup: if moving down a ring can land one ring above an
+        # opposing figure (especially the enemy ball carrier), take the swoop!
+        if not getattr(figure, 'is_biker', False) and current_square.ring.value >= Ring.MIDDLE.value:
+            def _swoop_score(sq: Square) -> int:
+                if sq.ring.value >= current_square.ring.value or sq.ring.value <= Ring.FLOOR.value:
+                    return 0
+                lower_ring = Ring(sq.ring.value - 1)
+                best = 0
+                for tsq in self.board.get_sector(sq.sector_index).squares_in_ring(lower_ring):
+                    if not self.board.are_in_base_to_base_contact(sq, tsq):
+                        continue
+                    for opp in tsq.figures_in_square():
+                        if opp.team != figure.team and opp.is_standing and not opp.is_biker:
+                            best = max(best, 2 if opp.has_ball else 1)
+                return best
+
+            best_swoop_sq = max(reachable, key=lambda sq: (_swoop_score(sq), self.board.sector_distance(current_square.sector_index, sq.sector_index)))
+            if _swoop_score(best_swoop_sq) > 0:
+                return best_swoop_sq
 
         goal_sector = self.goal_sector_for_team(figure.team)
         return max(
             reachable,
             key=lambda square: (
                 self.board.sector_distance(current_square.sector_index, square.sector_index),
-                square.ring.value,
+                square.ring in (Ring.MIDDLE, Ring.UPPER),
                 -self.board.sector_distance(square.sector_index, goal_sector),
             ),
         )
@@ -813,13 +1055,15 @@ class Game:
     # -----------------------------------------------------------------------
 
     def _manage_substitutions(self) -> List[str]:
-        """Rest tired or hurt figures and replace figures who are out for good.
+        """Rest tired or hurt figures, replace permanently-out figures, and
+        rotate rested higher-rated starters back onto the track.
 
         * D13: benched figures recover once their shaken/rest time expires.
         * D14: an unconscious or dead figure removed from the track is
-          replaced by a substitute of the same type.
-        * D11/H3: a shaken/injured figure, or one at its endurance limit,
-          leaves the track for a same-type substitute when one is ready.
+          replaced by the highest-rated ready substitute of the same type.
+        * D11/H3 (when ``auto_substitutions`` is True): a shaken/injured figure,
+          or one at its endurance limit, swaps with the best ready bench player,
+          and rested higher-rated starters sub back on for lower-rated subs.
         Penalised figures are never replaced (B16).
         """
         messages: List[str] = []
@@ -828,6 +1072,7 @@ class Game:
                 if figure.is_ready_to_return() and figure.status in _RECOVERABLE:
                     figure.status = FigureStatus.STANDING
 
+            # Always replace unconscious / dead figures (Rule D14)
             for figure in list(team.active_figures):
                 if figure.is_on_field or figure.status not in _PERMANENTLY_OUT:
                     continue
@@ -845,6 +1090,10 @@ class Game:
                 else:
                     substitute.is_on_field = False  # waits for space; returns via T1
 
+            if not self.auto_substitutions:
+                continue
+
+            # 1. Sub out tired or hurt figures for the highest-rated ready sub
             for figure in list(team.figures_on_field()):
                 reason = self._substitution_reason(figure)
                 if reason is None:
@@ -866,14 +1115,50 @@ class Game:
                     substitute.is_on_field = False
                 label = "needs a rest" if reason == "tired" else "leaves to recover"
                 messages.append(f"{figure.name} {label}; {substitute.name} comes on.")
+
+            # 2. Sub rested higher-rated stars back on in place of lower-rated subs
+            for star in sorted(
+                list(team.bench),
+                key=lambda f: f.overall_rating,
+                reverse=True,
+            ):
+                if getattr(star, 'is_biker', False):
+                    continue
+                if (
+                    not star.is_ready_to_return()
+                    or star.status in _PERMANENTLY_OUT
+                    or star.status in _RECOVERABLE
+                ):
+                    continue
+                star_kind = "skater" if star.is_skater else star.figure_type.value
+                replaceable = [
+                    f for f in team.figures_on_field()
+                    if ("skater" if f.is_skater else f.figure_type.value) == star_kind
+                    and not self._is_figure_busy(f)
+                    and f.overall_rating < star.overall_rating
+                ]
+                if not replaceable:
+                    continue
+                lowest = min(replaceable, key=lambda f: (f.overall_rating, -f.endurance_used))
+                square = self.board.find_square_of_figure(lowest)
+                if square is None:
+                    continue
+                self._remove_from_board(lowest)
+                team.substitute(lowest, star)
+                if lowest.endurance_used > 0:
+                    lowest.rest()
+                if not self.board.place_figure(
+                    star, square.sector_index, square.ring, square.position
+                ) and not self._place_at_entry(star):
+                    star.is_on_field = False
+                messages.append(
+                    f"{star.name} returns from rest for {lowest.name}."
+                )
         return messages
 
     @staticmethod
-    def _substitution_reason(figure: Any) -> Optional[str]:
-        """Why an on-track figure should be rotated off, or None to keep it."""
-        if getattr(figure, 'is_biker', False):
-            return None
-        busy = (
+    def _is_figure_busy(figure: Any) -> bool:
+        return bool(
             figure.has_ball
             or figure.is_towed
             or figure.tow_bar_holder
@@ -882,37 +1167,49 @@ class Game:
             or figure.is_being_carried
             or figure.is_carrying is not None
         )
-        if busy:
+
+    def _substitution_reason(self, figure: Any) -> Optional[str]:
+        """Why an on-track figure should be rotated off, or None to keep it."""
+        if getattr(figure, 'is_biker', False):
+            return None
+        if self._is_figure_busy(figure):
             return None
         if figure.status in _RECOVERABLE and (figure.shaken_time > 0 or figure.rest_time > 0):
             return "hurt"
-        if figure.needs_rest:
+        if self.endurance_enabled and figure.needs_rest:
             return "tired"
         return None
 
     @staticmethod
     def _find_substitute(team: Team, figure: Any) -> Optional[Any]:
-        """D14: a ready bench figure of the same kind (skater/catcher/biker)."""
+        """D14: highest-rated ready bench figure of the same kind (skater/catcher/biker)."""
         def kind(f: Any) -> str:
             return "skater" if f.is_skater else f.figure_type.value
 
-        for candidate in team.bench:
-            if (
-                kind(candidate) == kind(figure)
-                and candidate.is_ready_to_return()
-                and candidate.status not in _PERMANENTLY_OUT
-                and candidate.status not in _RECOVERABLE
-            ):
-                return candidate
-        return None
+        candidates = [
+            candidate for candidate in team.bench
+            if kind(candidate) == kind(figure)
+            and candidate.is_ready_to_return()
+            and candidate.status not in _PERMANENTLY_OUT
+            and candidate.status not in _RECOVERABLE
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda c: c.overall_rating)
 
     @staticmethod
     def _roll_rest_minutes() -> int:
         """H3: rest 3-6 minutes (d6, where 1-3 count as 3)."""
         return max(3, dice.roll_d6())
 
-    def _resolve_ball_path(self, visited: Iterable[Dict[str, Any]]) -> List[str]:
+    def _resolve_ball_path(
+        self,
+        visited: Iterable[Dict[str, Any]],
+        is_loose_dropped: bool = False,
+    ) -> List[str]:
         messages: List[str] = []
+        previously_fielded = is_loose_dropped or self.ball.is_dropped or (self.ball.fielding_team is not None)
+
         for square_info in visited:
             square = self.board.get_square(
                 square_info["sector"],
@@ -923,37 +1220,77 @@ class Game:
             if not figures:
                 continue
 
-            catchers = [figure for figure in figures if figure.can_field_ball and figure.is_on_field]
-            if catchers:
-                catcher = max(catchers, key=lambda figure: figure.skill)
-                result = self.ball.attempt_field(catcher)
-                messages.append(f"{catcher.name}: {result.message}")
-                if result.injury_result is not None:
-                    messages.extend(self._apply_injury_result(catcher, result.injury_result))
-                if result.success:
-                    break
+            # Rule A6 / D24 / D30: Fresh unfielded ball can only be fielded by an
+            # upright catcher with an action (or a temporary skater-catcher at -3 if all 4 catchers are out).
+            if not previously_fielded:
+                catchers = [
+                    f for f in figures
+                    if f.is_on_field and f.is_standing and f.can_act
+                    and (
+                        f.can_field_ball
+                        or (f.is_skater and self.team_for_side(f.team).can_field_with_regular_skater())
+                    )
+                ]
+                if catchers:
+                    catcher = max(catchers, key=lambda figure: figure.skill)
+                    opposing_nearby = sum(
+                        1 for f in figures
+                        if f.team != catcher.team and f.is_standing
+                    )
+                    temp_pen = -3 if not catcher.is_catcher else 0
+                    self.ball.sector_index = square.sector_index
+                    self.ball.ring = square.ring
+                    self.ball.position = square.position
+                    catcher.has_acted = True
+                    result = self.ball.attempt_field(
+                        catcher,
+                        opposing_nearby=opposing_nearby,
+                        temp_catcher_penalty=temp_pen,
+                    )
+                    messages.append(f"{catcher.name}: {result.message}")
+                    if result.injury_result is not None:
+                        messages.extend(self._apply_injury_result(catcher, result.injury_result))
+                    if result.success or result.bobbled:
+                        break
+                    continue
+
+                # Rule T2 / C16: No catcher fielded it; skaters/bikers in square must dodge
+                # (unless a standing teammate catcher is present in the square).
+                for figure in figures:
+                    if figure.is_catcher and figure.is_standing:
+                        continue
+                    teammate_catcher_present = any(
+                        c.is_catcher and c.is_standing and c.team == figure.team
+                        for c in figures
+                    )
+                    if teammate_catcher_present:
+                        continue
+                    avoid = dice.skill_check(figure.skill)
+                    if avoid.success:
+                        messages.append(f"{figure.name} avoids the ball.")
+                        continue
+                    figure.fall()
+                    messages.append(f"{figure.name} is clipped by the ball and falls.")
                 continue
 
+            # Previously fielded / dropped loose ball rolling downhill (Rules C18-C19, F14):
             for figure in figures:
-                # F14: loose ball pickup opportunity as ball passes through
-                if (self.ball.carrier is None
-                        and self.ball.state in (BallState.ON_TRACK,)
-                        and not getattr(figure, 'is_biker', False)
-                        and figure.can_act
-                        and figure.is_on_field
-                        and not figure.is_out_of_play):
+                if (
+                    self.ball.carrier is None
+                    and not getattr(figure, 'is_biker', False)
+                    and figure.is_standing
+                    and figure.can_act
+                    and figure.is_on_field
+                    and not figure.is_out_of_play
+                ):
+                    self.ball.sector_index = square.sector_index
+                    self.ball.ring = square.ring
+                    self.ball.position = square.position
                     pickup_msgs = self._try_loose_ball_pickup(figure, square)
                     if pickup_msgs:
                         messages.extend(pickup_msgs)
                         if self.ball.carrier is not None:
-                            break
-                        continue
-                avoid = dice.skill_check(figure.skill)
-                if avoid.success:
-                    messages.append(f"{figure.name} avoids the ball.")
-                    continue
-                figure.fall()
-                messages.append(f"{figure.name} is clipped by the ball and falls.")
+                            return messages
         return messages
 
     def _update_ball_carrier_progress(self, figure: Any, origin: Square, destination: Square) -> List[str]:
@@ -1401,15 +1738,30 @@ class Game:
         if not carrier_is_catcher and not carrier_is_fallen:
             return messages  # Skater keeps ball unless manual hand-off in GUI
 
-        # Check for opposing figures in same square (F28 hand-off modifier)
+        # Check for opposing figures in same square (Rule D28 hand-off modifier)
         opp_in_sq = len([
             f for f in carrier_sq.figures_in_square()
             if getattr(f, 'team', None) != getattr(carrier, 'team', None)
+            and getattr(f, 'is_standing', False)
         ])
-        modifier = -opp_in_sq  # -1 per opponent in square
+        # Rule D28: No skill roll required unless opposing player in same square
+        # or carrier is handing off from prone (Rule F13: -2 skill roll).
+        if opp_in_sq == 0 and not carrier_is_fallen:
+            carrier.has_ball = False
+            best_target.has_ball = True
+            self.ball.carrier = best_target
+            target_sq = self.board.find_square_of_figure(best_target)
+            if target_sq is not None:
+                self.ball.sector_index = target_sq.sector_index
+                self.ball.ring = target_sq.ring
+                self.ball.position = target_sq.position
+            messages.append(f"{carrier.name} hands off to {best_target.name}.")
+            return messages
 
-        # F13: fallen carrier hand-off gives receiver -2 skill
+        modifier = -opp_in_sq  # -1 per opponent in square
         if carrier_is_fallen:
+            modifier -= 2
+        if getattr(carrier, 'status', None) == FigureStatus.MAN_TO_MAN:
             modifier -= 2
 
         result = dice.skill_check(getattr(best_target, 'skill', 7), modifier)
@@ -1417,6 +1769,11 @@ class Game:
             carrier.has_ball = False
             best_target.has_ball = True
             self.ball.carrier = best_target
+            target_sq = self.board.find_square_of_figure(best_target)
+            if target_sq is not None:
+                self.ball.sector_index = target_sq.sector_index
+                self.ball.ring = target_sq.ring
+                self.ball.position = target_sq.position
             messages.append(
                 f"{carrier.name} hands off to {best_target.name} "
                 f"({result.roll} vs {result.target}).")
@@ -1495,8 +1852,10 @@ class Game:
     def _advance_endurance(self, figure: Any) -> None:
         """Rule H3: Track endurance depletion for active moving figures.
 
-        Standing still = no endurance loss. Towed = no loss.
+        Standing still = no endurance loss. Towed = no loss. Bikers = no loss.
         """
+        if not self.endurance_enabled:
+            return
         if not getattr(figure, 'is_on_field', False):
             return
         if getattr(figure, 'is_towed', False):
@@ -1625,20 +1984,27 @@ class Game:
     # -----------------------------------------------------------------------
 
     def _try_loose_ball_pickup(self, figure: Any, square: Square) -> List[str]:
-        """Rule F14: Use action to attempt pickup as ball passes through square."""
+        """Rule F14/C19: Use action to attempt pickup of a dropped/bounced loose ball."""
         messages: List[str] = []
-        if figure.has_acted or not figure.can_act:
+        if figure.has_acted or not figure.can_act or not figure.is_standing:
             return messages
         if not figure.is_on_field or figure.is_out_of_play:
             return messages
         if getattr(figure, 'is_biker', False):
             return messages  # Bikers cannot pick up ball
 
-        # Attempt pickup
+        prev_team = self.ball.activation_team or self.ball.fielding_team
         success, roll = self.ball.attempt_pickup(figure)
         figure.has_acted = True
         if success:
+            self.ball.sector_index = square.sector_index
+            self.ball.ring = square.ring
+            self.ball.position = square.position
             messages.append(f"{figure.name} picks up loose ball (roll {roll})!")
+            # Rule A12: Opposing team recovering a fielded ball steals possession
+            # and must complete an activation lap from this sector.
+            if prev_team is not None and figure.team != prev_team:
+                messages.append(self.ball.steal(figure.team, square.sector_index))
         else:
             messages.append(f"{figure.name} fails to pick up ball (roll {roll}).")
         return messages

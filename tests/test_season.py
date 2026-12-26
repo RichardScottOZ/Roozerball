@@ -121,9 +121,16 @@ class TestBetweenGames(unittest.TestCase):
         season = Season()
         team = _team()
         season.add_team(team)
-        team.roster[0].injuries = ['badly_injured']
+        fig = team.roster[0]
+        fig.injuries = ['badly_injured']
         msgs = season.between_games(team)
         self.assertTrue(any("out for" in m.lower() for m in msgs))
+        self.assertEqual(fig.games_suspended, 5)
+        # Subsequent between_games calls count down to 0 and clear the injury
+        for remaining in (4, 3, 2, 1, 0):
+            season.between_games(team)
+            self.assertEqual(fig.games_suspended, remaining)
+        self.assertEqual(fig.injuries, [])
 
 
 class TestGenerateReplacement(unittest.TestCase):

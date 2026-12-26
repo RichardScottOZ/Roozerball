@@ -95,9 +95,8 @@ class FullMatchSimulationTests(unittest.TestCase):
         rests = sum(" needs a rest; " in line for m in self.matches for line in m["log"])
         self.assertGreater(rests, 0)
 
-    @unittest.expectedFailure
     def test_swoops_happen(self):
-        """Known bug: swoop targets are only searched in the swooper's own square."""
+        """Cross-ring swoops (G37-G43) happen naturally during simulated matches."""
         swoops = sum("swoop" in line.lower() for m in self.matches for line in m["log"])
         self.assertGreater(swoops, 0)
 
@@ -158,6 +157,40 @@ class FatigueTests(unittest.TestCase):
         self.assertGreaterEqual(self.skater.rest_time, 2)  # rolled 3-6, then one clock tick
         self.assertEqual(self.skater.endurance_used, 0)
         self.assertEqual(sum(f.is_skater for f in team.figures_on_field()), MAX_SKATERS)
+
+    def test_starters_out_rate_bench_and_return_after_rest(self):
+        """Starters have higher ratings than bench subs and sub back on once rested."""
+        team = self.game.home_team
+        starters = [f for f in team.active_figures if f.is_skater]
+        bench_skaters = [f for f in team.bench if f.is_skater]
+        self.assertGreaterEqual(
+            min(f.overall_rating for f in starters),
+            max(f.overall_rating for f in bench_skaters),
+        )
+        best_starter = max(starters, key=lambda f: f.overall_rating)
+        # Force a guaranteed higher rating than every bench skater
+        best_starter.base_skill = 11
+        best_starter.base_combat = 10
+        best_starter.base_toughness = 11
+        best_starter.endurance_used = best_starter.max_endurance
+        self.game.execute_clock_phase()
+        self.assertIn(best_starter, team.bench)
+        # Tick down rest until ready; star should sub back on for lower-rated sub
+        while best_starter.rest_time > 0:
+            self.game.execute_clock_phase()
+        self.assertTrue(best_starter.is_on_field)
+        self.assertIn(best_starter, team.active_figures)
+
+    def test_auto_substitutions_disabled_causes_late_game_fatigue(self):
+        """When auto_substitutions=False, tired skaters stay on the track and slow down."""
+        game = Game(seed=5, auto_substitutions=False)
+        skater = next(f for f in game.home_team.active_figures if f.is_skater)
+        base_spd = skater.speed
+        skater.endurance_used = skater.max_endurance + 1
+        skater.update_fatigue()
+        game.execute_clock_phase()
+        self.assertTrue(skater.is_on_field)
+        self.assertEqual(skater.speed, base_spd - 1)
 
 
 class ReturnToPlayTests(unittest.TestCase):

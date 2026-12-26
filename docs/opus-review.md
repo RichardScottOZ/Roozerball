@@ -169,8 +169,8 @@ Each version is a shippable increment. Version numbers continue from `pyproject.
 
 1. ✅ `Game(seed)` and the simulation/invariant test, which captures today's broken metrics as failing tests.
 2. ✅ Endurance and return-to-play fixes (biggest single impact on how a match feels).
-3. Alternate the attacker side, enforce the F1 activation check, and handle the missed-shot bounce.
-4. Swoop targeting across squares, plus incline bonus in movement.
+3. ✅ Alternate the attacker side, enforce the F1 activation check, and handle the missed-shot bounce.
+4. ✅ Swoop targeting across squares, square-level ball movement, incline bonus in movement, and rating-aware star/sub rotation.
 5. Packaging, ruff and CI.
 6. Bridge: stdio IPC and Python discovery.
 
@@ -216,3 +216,40 @@ Each version is a shippable increment. Version numbers continue from `pyproject.
 
 > [!WARNING]
 > **Goals per match fell from 1.4 to ~0.1.** An A/B test with fatigue switched off entirely gives the same ~0.1. The old scoring rate was a side effect of exhausted figures crawling into the goal sector late in the match. The real bottleneck is that the ball almost never reaches a skater: about 2 fields, 1.4 hand-offs and 0 activations per match, because the ball moves a whole *sector* per speed point (bug #9). That is the next fix to make, together with the F1 activation check (bug #4).
+
+### PR 3–4: square-level ball movement, F1 activation & missed-shot bounces, cross-ring swoops, incline movement, and star/sub rotation
+
+**What changed**
+
+- **Square-by-square ball physics (C13–C18, A6, D26–D31).**
+  - [ball.py](../roozerball/engine/ball.py) now moves **one square per speed point** around the active ring (`SQUARES_PER_RING`) instead of jumping an entire sector per point, and slips down half a square (one ring every even turn) *before* moving.
+  - Dropped balls (`is_dropped=True`, C18) roll downhill through the lower rings to the gutter in the same turn instead of decelerating to 0 in place.
+  - Fresh unfielded cannon balls can only be fielded by upright catchers with an action (or temporary skater-catchers at −3 when all 4 catchers are out, D30); regular skaters dodge instead of bare-handing unfielded cannonballs.
+  - Uncontested hand-offs (D28, no standing opponent in the square and upright carrier) succeed automatically without a spurious drop roll; teammate skaters arriving in base-to-base contact with a moved/fallen catcher also trigger hand-offs (F11/F13).
+- **Scoring activation, red-line distance, bounces & steals (F1–F9, A12).**
+  - `execute_scoring_phase` and [scoring.py](../roozerball/engine/scoring.py) now require the ball to be **activated** for the shooter's team (F1) and limit each skater to one shot per turn (D20).
+  - Legal shots can be taken from red-line squares in Middle (`distance=1`, −1) and Lower (`distance=2`, −2) as well as Upper (`distance=0`), counting blocking defenders along the line (F3/F7).
+  - Missed shots that don't go dead bounce left or right of the red line (`Ring.UPPER` pos 2 or 1), dropping off the shooter so nearby figures with an action can fight for the rebound (F8–F9); opposing recoveries trigger `Ball.steal` (A12).
+- **Brawl attacker order & cross-ring swoops (G12, G37–G43) + C10/C11 incline movement.**
+  - [board.py](../roozerball/engine/board.py) `squares_in_range` now uses Dijkstra search with C10 consecutive downhill bonuses (`+1, +2, +2`, matching rulebook Example X4) and C11 consecutive uphill costs (`+1, +2, +2`, Example X5), plus exact ≥1/3 arc-overlap `are_in_base_to_base_contact` (F10).
+  - Brawl attacker side in [game.py](../roozerball/engine/game.py) is chosen by movement/slot initiative order within the square instead of hardcoding Home as attacker (G12).
+  - Swoops now search one ring *below* the swooper in base-to-base contact (G39–G40), and [combat.py](../roozerball/engine/combat.py) `resolve_swoop` checks toughness (−1) on the swooper when the swooper loses (G43).
+- **Rating-aware starters, star return from rest, and optional toggles (H3, D14).**
+  - [team.py](../roozerball/engine/team.py) `select_starting_lineup` picks the highest-rated 5 skaters (including top Speeders!), 2 catchers, and 3 bikers by `overall_rating`, leaving lower-rated players as bench subs.
+  - When a rested star on the bench is ready (`overall_rating` higher than an on-track non-busy sub), the AI rotates the star **back on**.
+  - Added `Game(..., endurance_enabled=True, auto_substitutions=True)` toggles so games can also be played with manual/disabled auto-subs where tired players stay out and visibly slow down.
+
+**Measured effect (50 seeded matches with `auto_subs=True`, 20 with `auto_subs=False`)**
+
+| Metric | After PR 1–2 | After PR 3–4 (`auto_subs=True`) | After PR 3–4 (`auto_subs=False`) |
+|---|---|---|---|
+| Catcher fields / match | 2.0 | **5.50** | **6.00** |
+| Hand-offs / match | 1.4 | **4.98** | **5.15** |
+| Ball activations / match | 0.00 | **2.94** | **4.60** |
+| Scoring attempts / match | 0.83 | **2.44** | **3.70** |
+| Goals / match (all F1-activated) | 0.10 | **1.42** (Home 0.60, Vis 0.82) | **1.80** (Home 0.85, Vis 0.95) |
+| 0–0 matches | 92 % (55/60) | **18 % (9/50)** | **10 % (2/20)** |
+| Missed-shot bounces / match | 0.00 | **0.36** (steals: 0.14) | **0.85** (steals: 0.40) |
+| Cross-ring swoops / match | 0.00 | **14.32** | **24.05** |
+| Avg skater speed Q1 → Q4 | 5.3 → 5.4 | **5.72 → 5.63 → 5.61 → 5.61** | **4.72 → 3.47 → 2.29 → 1.36** |
+| Star returns from rest / match | 0 | **21.74** | 0 (manual/off) |

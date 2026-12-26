@@ -263,22 +263,34 @@ class Board:
     def are_in_base_to_base_contact(self, sq1: Square, sq2: Square) -> bool:
         """Rule F10: At least 1/3 base overlap = in contact.
 
-        Two squares are in contact if they share a side (same ring adjacent sector,
-        or same sector adjacent ring). Diagonal (corner-to-corner) is NOT contact.
+        Two squares are in contact if they share a radial side (same ring,
+        adjacent square) or share >= 1/3 of the smaller square's arc across
+        adjacent rings in the same sector. Diagonal (corner-to-corner) is NOT contact.
         """
         if sq1 is sq2:
             return True
+        if sq1.ring == Ring.CANNON or sq2.ring == Ring.CANNON:
+            return False
         same_sector = sq1.sector_index == sq2.sector_index
-        adj_sector = abs((sq1.sector_index - sq2.sector_index + 12) % 12) in (1, 11)
         same_ring = sq1.ring == sq2.ring
-        adj_ring = abs(sq1.ring.value - sq2.ring.value) == 1
 
-        # Side-by-side in same ring (different sectors)
-        if same_ring and adj_sector and sq1.position == sq2.position:
-            return True
-        # Same sector, adjacent rings
-        if same_sector and adj_ring and sq1.position == sq2.position:
-            return True
+        if same_ring:
+            n = SQUARES_PER_RING[sq1.ring]
+            if same_sector:
+                return abs(sq1.position - sq2.position) == 1
+            if self.next_sector(sq1.sector_index) == sq2.sector_index:
+                return sq1.position == n - 1 and sq2.position == 0
+            if self.next_sector(sq2.sector_index) == sq1.sector_index:
+                return sq2.position == n - 1 and sq1.position == 0
+            return False
+
+        if same_sector and abs(sq1.ring.value - sq2.ring.value) == 1:
+            n1 = SQUARES_PER_RING[sq1.ring]
+            n2 = SQUARES_PER_RING[sq2.ring]
+            a0, a1 = sq1.position / n1, (sq1.position + 1) / n1
+            b0, b1 = sq2.position / n2, (sq2.position + 1) / n2
+            overlap = min(a1, b1) - max(a0, b0)
+            return overlap * max(n1, n2) >= (1.0 / 3.0) - 1e-9
         return False
 
     def get_adjacent_squares(self, square: Square) -> List[Square]:
@@ -426,33 +438,47 @@ class Board:
                          ) -> List[Tuple[Square, int]]:
         """All squares reachable with given movement points. Returns (square, cost) pairs.
 
-        Uses BFS. Cannon track excluded for normal movement (Rule C7).
+        Uses Dijkstra search incorporating C10 downhill speed bonuses (+1, +2, +2
+        consecutive) and C11 uphill extra costs (+1, +2, +2 consecutive).
+        Cannon track excluded for normal movement (Rule C7).
         Biker constraints: E3 (first-square-straight), E7 (90-degree turning).
         """
-        from collections import deque
+        import heapq
         from roozerball.engine.constants import BIKE_MAX_TURN_SPEED
 
         is_biker = figure_type == FigureType.BIKER
+        max_steps = movement_points + sum(DOWNHILL_CONSECUTIVE)
 
-        # BFS state: (square, cost, last_changed_ring)
-        visited: Dict[int, int] = {}   # id(square) -> min cost (ring-change state tracked in queue only)
-        queue = deque([(from_square, 0, False)])
-        visited[id(from_square)] = 0
-        results: List[Tuple[Square, int]] = []
+        # State: (cost, steps, tie_id, square, consec_down, consec_up)
+        best_state: Dict[Tuple[int, int, int], int] = {(id(from_square), 0, 0): 0}
+        min_square_cost: Dict[int, Tuple[Square, int]] = {}
+        counter = 0
+        heap: List[Tuple[int, int, int, Square, int, int]] = [
+            (0, 0, counter, from_square, 0, 0)
+        ]
 
-        while queue:
-            sq, cost, last_changed_ring = queue.popleft()
+        while heap:
+            cost, steps, _, sq, consec_down, consec_up = heapq.heappop(heap)
+            state_key = (id(sq), consec_down, consec_up)
+            if cost > best_state.get(state_key, cost):
+                continue
+            if steps >= max_steps:
+                continue
+
+            last_changed_ring = (consec_down > 0 or consec_up > 0)
+
             for adj in self._counterclockwise_adjacent_squares(sq):
                 if adj.ring == Ring.CANNON:
                     continue  # Rule C7
 
                 # E3: biker first step must be same ring + next sector counterclockwise
-                if is_biker and cost == 0:
+                if is_biker and steps == 0:
                     next_sector = (sq.sector_index + 1) % 12
                     if not (adj.ring == sq.ring and adj.sector_index == next_sector):
                         continue
 
-                this_changes_ring = adj.ring != sq.ring
+                ring_delta = adj.ring.value - sq.ring.value
+                this_changes_ring = ring_delta != 0
 
                 # E7: biker turning constraints based on speed
                 if is_biker and this_changes_ring:
@@ -461,18 +487,48 @@ class Board:
                     if last_changed_ring:
                         continue  # no consecutive ring changes at any speed
 
-                step_cost = 1
-                if adj.ring.value > sq.ring.value:
-                    step_cost = 2  # uphill base cost
+                if ring_delta < 0:
+                    # C10: downhill grants +1 on 1st drop, +2 on 2nd/3rd consecutive drop
+                    bonus = (
+                        DOWNHILL_CONSECUTIVE[consec_down]
+                        if consec_down < len(DOWNHILL_CONSECUTIVE)
+                        else 1
+                    )
+                    step_cost = 1 - bonus
+                    next_down = min(consec_down + 1, len(DOWNHILL_CONSECUTIVE))
+                    next_up = 0
+                elif ring_delta > 0:
+                    # C11: uphill costs +1 extra on 1st climb, +2 extra on 2nd/3rd consecutive
+                    extra = (
+                        UPHILL_CONSECUTIVE_EXTRA[consec_up]
+                        if consec_up < len(UPHILL_CONSECUTIVE_EXTRA)
+                        else 1
+                    )
+                    step_cost = 1 + extra
+                    next_down = 0
+                    next_up = min(consec_up + 1, len(UPHILL_CONSECUTIVE_EXTRA))
+                else:
+                    step_cost = 1
+                    next_down = 0
+                    next_up = 0
+
                 new_cost = cost + step_cost
                 if new_cost <= movement_points:
-                    sq_id = id(adj)
-                    if sq_id not in visited or visited[sq_id] > new_cost:
-                        visited[sq_id] = new_cost
-                        queue.append((adj, new_cost, this_changes_ring))
-                        results.append((adj, new_cost))
+                    next_key = (id(adj), next_down, next_up)
+                    if next_key not in best_state or new_cost < best_state[next_key]:
+                        best_state[next_key] = new_cost
+                        counter += 1
+                        heapq.heappush(
+                            heap,
+                            (new_cost, steps + 1, counter, adj, next_down, next_up),
+                        )
+                    if adj is not from_square:
+                        display_cost = max(0, new_cost)
+                        prev = min_square_cost.get(id(adj))
+                        if prev is None or display_cost < prev[1]:
+                            min_square_cost[id(adj)] = (adj, display_cost)
 
-        return results
+        return list(min_square_cost.values())
 
     def _counterclockwise_adjacent_squares(self, square: Square) -> List[Square]:
         """Return legal movement adjacencies while preventing clockwise travel."""

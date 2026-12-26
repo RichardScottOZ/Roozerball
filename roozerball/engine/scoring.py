@@ -94,8 +94,9 @@ def attempt_score(
     distance: int = 0,
     combat_result: Optional[CombatResult] = None,
     is_offense_combat: bool = True,
+    ball_activated: bool = True,
 ) -> ScoringAttempt:
-    """Attempt to score (Rule F2)."""
+    """Attempt to score (Rules F1-F2)."""
     attempt = ScoringAttempt(shooter=shooter)
 
     # Check requirements (F1)
@@ -104,6 +105,9 @@ def attempt_score(
         return attempt
     if not getattr(shooter, 'has_ball', False):
         attempt.messages.append("Shooter doesn't have the ball!")
+        return attempt
+    if not ball_activated:
+        attempt.messages.append("Ball must be activated before attempting to score!")
         return attempt
 
     mods = calculate_scoring_modifiers(

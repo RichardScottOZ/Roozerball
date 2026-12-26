@@ -2,8 +2,8 @@ import unittest
 from unittest.mock import patch
 
 from roozerball.engine.ball import Ball
-from roozerball.engine.constants import BallState, FigureStatus, Ring
-from roozerball.engine.dice import CheckResult, InjuryResult
+from roozerball.engine.constants import BallState, FigureStatus, Ring, TeamSide
+from roozerball.engine.dice import CheckResult, InjuryResult, MissedShotResult
 from roozerball.engine.game import Game
 
 
@@ -192,6 +192,7 @@ class GamePhaseTests(unittest.TestCase):
         self.game.ball.sector_index = figure.sector_index
         self.game.ball.ring = figure.ring
         self.game.ball.position = figure.square_position
+        self.game.ball.activate(TeamSide.HOME)
         figure.pick_up_ball()
 
         with patch("roozerball.engine.scoring.dice.roll_2d6", return_value=2):
@@ -202,6 +203,91 @@ class GamePhaseTests(unittest.TestCase):
         self.assertEqual(self.game.home_team.score, 1)
         self.assertEqual(self.game.ball.state, BallState.NOT_IN_PLAY)
         self.assertFalse(self.game.field_reset_pending)
+
+    def test_unactivated_ball_cannot_score(self) -> None:
+        """Rule F1: A skater in the goal square cannot score until the ball is activated."""
+        figure = self.game.home_team.active_figures[0]
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        self.game.board.place_figure(figure, self.game.board.visitor_goal_sector, Ring.UPPER, 0)
+        self.game.ball.state = BallState.FIELDED
+        self.game.ball.carrier = figure
+        self.game.ball.is_activated = False
+        figure.pick_up_ball()
+
+        with patch("roozerball.engine.scoring.dice.roll_2d6", return_value=2):
+            result = self.game.execute_scoring_phase()
+
+        self.assertEqual(self.game.home_team.score, 0)
+        self.assertTrue(figure.has_ball)
+        self.assertNotIn("GOAL", " ".join(result.messages))
+
+    def test_missed_shot_bounce_drops_ball_left_or_right(self) -> None:
+        """Rule F8: Non-dead missed shot drops ball into left/right goal square instead of staying on shooter."""
+        figure = self.game.home_team.active_figures[0]
+        figure.base_skill = 7
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        goal_sector = self.game.board.visitor_goal_sector
+        self.game.board.place_figure(figure, goal_sector, Ring.UPPER, 0)
+        self.game.ball.state = BallState.FIELDED
+        self.game.ball.carrier = figure
+        self.game.ball.activate(TeamSide.HOME)
+        figure.pick_up_ball()
+
+        with patch("roozerball.engine.scoring.dice.roll_2d6", return_value=12):
+            with patch("roozerball.engine.scoring.dice.roll_missed_shot", return_value=MissedShotResult(False, "left")):
+                result = self.game.execute_scoring_phase()
+
+        self.assertIn("bounces left", " ".join(result.messages))
+        self.assertFalse(figure.has_ball)
+        self.assertIsNone(self.game.ball.carrier)
+        self.assertEqual(self.game.ball.state, BallState.ON_TRACK)
+        self.assertTrue(self.game.ball.is_dropped)
+        self.assertEqual((self.game.ball.sector_index, self.game.ball.ring, self.game.ball.position), (goal_sector, Ring.UPPER, 2))
+
+    def test_brawl_attacker_side_follows_slot_and_movement_initiative(self) -> None:
+        """Rule G12: Visitor moving into a stationary Home defender attacks as ATK, not always Home."""
+        home_skater = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        vis_skater = next(f for f in self.game.visitor_team.active_figures if f.is_skater)
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        self.game.board.place_figure(home_skater, 2, Ring.MIDDLE, 0)
+        self.game.board.place_figure(vis_skater, 2, Ring.MIDDLE, 0)
+        home_skater.has_moved = False  # stationary
+        vis_skater.has_moved = True    # moving attacker
+        self.game.current_initiative_sector = 2
+
+        seen_attackers = []
+        orig_resolve = __import__("roozerball.engine.combat", fromlist=["resolve_brawl"]).resolve_brawl
+
+        def spy_brawl(atk, defs, board=None):
+            seen_attackers.append(atk[0].team)
+            return orig_resolve(atk, defs, board=board)
+
+        with patch("roozerball.engine.game.resolve_brawl", side_effect=spy_brawl):
+            self.game.execute_combat_phase()
+
+        self.assertEqual(seen_attackers, [TeamSide.VISITOR])
+
+    def test_cross_ring_swoop_resolves(self) -> None:
+        """Rule G37-G43: Figure that dropped down a ring can swoop an opponent one ring below."""
+        swooper = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        target = next(f for f in self.game.visitor_team.active_figures if f.is_skater)
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        self.game.board.place_figure(swooper, 3, Ring.MIDDLE, 1)
+        self.game.board.place_figure(target, 3, Ring.LOWER, 0)
+        swooper.moved_from_ring = Ring.UPPER
+        swooper.has_moved = True
+        target.has_moved = True
+        self.game.current_initiative_sector = 3
+
+        result = self.game.execute_combat_phase()
+
+        self.assertIn("swoops and falls", " ".join(result.messages))
+        self.assertTrue(swooper.swooped_this_turn)
+        self.assertTrue(swooper.is_fallen)
 
     def test_movement_options_do_not_offer_clockwise_destinations(self) -> None:
         figure = self.game.home_team.active_figures[0]

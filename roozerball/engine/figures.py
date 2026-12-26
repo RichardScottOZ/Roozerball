@@ -132,6 +132,16 @@ class Figure:
     def toughness(self) -> int:
         return max(0, self.base_toughness + self.toughness_mod + self._total_penalty())
 
+    @property
+    def overall_rating(self) -> int:
+        """Inherent rating from base stats (used for starter vs bench sub selection)."""
+        return self.base_speed + self.base_skill + self.base_combat + self.base_toughness
+
+    @property
+    def effective_rating(self) -> int:
+        """Current on-track rating including fatigue and injury/shaken penalties."""
+        return self.speed + self.skill + self.combat + self.toughness
+
     # -- Endurance (H3) --
     @property
     def max_endurance(self) -> int:
@@ -146,6 +156,11 @@ class Figure:
         limit = self.max_endurance
         over = self.endurance_used - limit
         self.fatigue_penalty = 0 if over <= 0 else 1 + (over - 1) // limit
+
+    @property
+    def overall_rating(self) -> int:
+        """Bikers all share 2/12 speed; rank by skill, combat, and toughness."""
+        return self.base_skill + self.base_combat + self.base_toughness
 
     @property
     def needs_rest(self) -> bool:
@@ -317,6 +332,11 @@ class Biker(Figure):
         if self.entered_field_this_turn:
             return BIKE_MIN_SPEED
         return max(BIKE_MIN_SPEED, min(BIKE_MAX_SPEED, base - tow_penalty))
+
+    @property
+    def overall_rating(self) -> int:
+        """Bikers all share 2/12 speed; rank by skill, combat, and toughness."""
+        return self.base_skill + self.base_combat + self.base_toughness
 
     @property
     def needs_rest(self) -> bool:
