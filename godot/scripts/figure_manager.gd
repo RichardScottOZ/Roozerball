@@ -92,12 +92,13 @@ func update_from_state(board_data: Array, home_team: Dictionary, visitor_team: D
 			var base_pos: Vector3 = arena.get_square_world_pos(
 				info["sector_index"], info["ring"], info["position"]
 			)
-			# Offset within the square so multiple figures don't overlap.
+			# Offset within the square so multiple figures don't overlap, standing cleanly ON the track surface.
 			var slot_off: int = info["slot_offset"]
+			var hover_y: float = 0.22 if str(info.get("type", "")) == "biker" else 0.44
 			var offset := Vector3(
-				sin(slot_off * 1.2) * 0.3,
-				0.15,  # Slight hover above surface.
-				cos(slot_off * 1.2) * 0.3,
+				sin(slot_off * 1.4) * 0.36,
+				hover_y,
+				cos(slot_off * 1.4) * 0.36,
 			)
 			_target_positions[fig_name] = base_pos + offset
 			# Snap newly-created figures to their position immediately so

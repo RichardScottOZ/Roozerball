@@ -17,13 +17,13 @@ const ArenaBuilderScript = preload("res://scripts/arena_builder.gd")
 enum Mode { OVERHEAD, TRACKSIDE, GOALCAM, FOLLOW_BALL, FOLLOW_PLAYER }
 
 # ── configuration ────────────────────────────────────────────────────
-@export var overhead_height := 32.0
-@export var trackside_height := 4.0
-@export var trackside_distance := 20.0
-@export var goalcam_distance := 5.0
-@export var goalcam_height := 3.0
-@export var follow_height := 6.0       # Height above target in follow modes.
-@export var follow_distance := 9.0     # Horizontal distance in follow ball mode.
+@export var overhead_height := 34.0
+@export var trackside_height := 17.5
+@export var trackside_distance := 23.5
+@export var goalcam_distance := 4.5
+@export var goalcam_height := 8.5
+@export var follow_height := 7.5       # Height above target in follow modes.
+@export var follow_distance := 10.0    # Horizontal distance in follow ball mode.
 @export var follow_close_distance := 5.5  # Horizontal distance in follow player mode.
 @export var lerp_speed := 3.5
 @export var orbit_speed := 0.15        # rad/s for trackside auto-orbit.
@@ -137,10 +137,10 @@ func _update_camera_target(delta: float) -> void:
 			var ts_h := trackside_height + _pitch_offset * trackside_distance * trackside_pitch_scale
 			_target_pos = Vector3(
 				cos(_orbit_angle) * trackside_distance,
-				max(0.5, ts_h),
+				max(3.5, ts_h),
 				sin(_orbit_angle) * trackside_distance
 			)
-			_target_look = Vector3.ZERO
+			_target_look = Vector3(0.0, 1.4, 0.0)
 		Mode.GOALCAM:
 			# Anchored behind the home goal by default; horizontal drag orbits
 			# around the arena edge and vertical drag adjusts height.
@@ -148,10 +148,10 @@ func _update_camera_target(delta: float) -> void:
 			var goal_angle := base_angle + _orbit_angle * goalcam_orbit_scale
 			_target_pos = Vector3(
 				cos(goal_angle) * (ArenaBuilderScript.WALL_RADIUS + goalcam_distance),
-				goalcam_height + _pitch_offset * 5.0,
+				max(4.5, goalcam_height + _pitch_offset * 5.0),
 				sin(goal_angle) * (ArenaBuilderScript.WALL_RADIUS + goalcam_distance)
 			)
-			_target_look = Vector3.ZERO
+			_target_look = Vector3(0.0, 1.8, 0.0)
 		Mode.FOLLOW_BALL:
 			# Slowly orbit around the ball so the view doesn't stay static.
 			_orbit_angle += orbit_speed * delta
@@ -192,7 +192,7 @@ func _apply_trackside_instantly() -> void:
 		trackside_height,
 		sin(_orbit_angle) * trackside_distance
 	)
-	_target_look = Vector3.ZERO
+	_target_look = Vector3(0.0, 1.4, 0.0)
 	if _camera:
 		_camera.global_position = _target_pos
 		_camera.look_at(_target_look, Vector3.UP)

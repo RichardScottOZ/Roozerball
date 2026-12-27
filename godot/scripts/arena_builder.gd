@@ -52,10 +52,10 @@ const HOME_COLOR := Color(0.12, 0.47, 0.71)
 const VISITOR_COLOR := Color(0.84, 0.15, 0.16)
 
 const RING_COLORS := {
-	"floor":  Color(0.20, 0.35, 0.60),
-	"lower":  Color(0.45, 0.32, 0.55),
-	"middle": Color(0.55, 0.38, 0.22),
-	"upper":  Color(0.28, 0.55, 0.35),
+	"floor":  Color(0.14, 0.24, 0.42),
+	"lower":  Color(0.28, 0.22, 0.38),
+	"middle": Color(0.38, 0.27, 0.17),
+	"upper":  Color(0.19, 0.36, 0.25),
 }
 
 const WALL_RADIUS := 16.4
@@ -146,11 +146,11 @@ func _build_track_surface_merged() -> void:
 
 					st.set_color(sq_col)
 					st.add_vertex(p0)
+					st.add_vertex(p2)
 					st.add_vertex(p1)
-					st.add_vertex(p2)
 					st.add_vertex(p0)
-					st.add_vertex(p2)
 					st.add_vertex(p3)
+					st.add_vertex(p2)
 
 				var mid_angle := (a0 + a1) * 0.5
 				var mid_r := (r_in + r_out) * 0.5
@@ -169,6 +169,7 @@ func _build_track_surface_merged() -> void:
 	mat.vertex_color_use_as_albedo = true
 	mat.roughness = 0.82
 	mat.metallic = 0.06
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	track_inst.material_override = mat
 	add_child(track_inst)
 

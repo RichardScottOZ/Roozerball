@@ -67,6 +67,17 @@ func _ready() -> void:
 		GameBridge.game_over.connect(_on_game_over)
 		GameBridge.engine_ready.connect(_on_engine_ready)
 
+	var all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
+	for arg in all_args:
+		if arg.begins_with("--screenshot="):
+			var shot_path := arg.substr(13)
+			get_tree().create_timer(2.2).timeout.connect(func() -> void:
+				await RenderingServer.frame_post_draw
+				get_viewport().get_texture().get_image().save_png(shot_path)
+				get_tree().quit()
+			)
+			break
+
 
 func _on_engine_ready() -> void:
 	GameBridge.request_board_state()
@@ -213,24 +224,22 @@ func _setup_lighting() -> void:
 	env.name = "WorldEnv"
 	var environment := Environment.new()
 	environment.background_mode = Environment.BG_COLOR
-	environment.background_color = Color(0.04, 0.04, 0.08)
+	environment.background_color = Color(0.04, 0.05, 0.09)
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	environment.ambient_light_color = Color(0.55, 0.55, 0.65)
-	environment.ambient_light_energy = 1.2
+	environment.ambient_light_color = Color(0.45, 0.48, 0.58)
+	environment.ambient_light_energy = 0.55
 	environment.tonemap_mode = Environment.TONE_MAPPER_ACES
 	environment.glow_enabled = true
-	environment.glow_intensity = 0.5
-	environment.glow_bloom = 0.3
-	environment.fog_enabled = true
-	environment.fog_light_color = Color(0.1, 0.1, 0.15)
-	environment.fog_density = 0.005
+	environment.glow_intensity = 0.35
+	environment.glow_bloom = 0.15
+	environment.fog_enabled = false
 	env.environment = environment
 	add_child(env)
 
 	var key_light := DirectionalLight3D.new()
 	key_light.name = "OverheadKeyLight"
-	key_light.rotation_degrees = Vector3(-90, 0, 0)
-	key_light.light_energy = 2.0
+	key_light.rotation_degrees = Vector3(-65, 25, 0)
+	key_light.light_energy = 1.15
 	key_light.light_color = Color(1.0, 0.97, 0.92)
 	add_child(key_light)
 
@@ -244,7 +253,7 @@ func _setup_lighting() -> void:
 		var light := SpotLight3D.new()
 		light.name = "Floodlight_%d" % i
 		light.position = floodlight_positions[i]
-		light.light_energy = 2.5
+		light.light_energy = 1.35
 		light.light_color = Color(1.0, 0.95, 0.85)
 		light.spot_range = 55.0
 		light.spot_angle = 50.0

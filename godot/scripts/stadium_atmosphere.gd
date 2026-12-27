@@ -29,26 +29,28 @@ func _build_stands_batched() -> void:
 	var tiers := 4
 	var segments := 48
 	for tier_idx in range(tiers):
-		var frac := float(tier_idx) / float(tiers)
-		var r_in := STAND_INNER_R + frac * (STAND_OUTER_R - STAND_INNER_R)
-		var r_out := r_in + (STAND_OUTER_R - STAND_INNER_R) / tiers
-		var y := STAND_BASE_Y + frac * (STAND_TOP_Y - STAND_BASE_Y)
-		var col := STAND_COLOR.lerp(CROWD_COLOR, frac * 0.5)
+		var frac0 := float(tier_idx) / float(tiers)
+		var frac1 := float(tier_idx + 1) / float(tiers)
+		var r_in := STAND_INNER_R + frac0 * (STAND_OUTER_R - STAND_INNER_R)
+		var r_out := STAND_INNER_R + frac1 * (STAND_OUTER_R - STAND_INNER_R)
+		var y_in := STAND_BASE_Y + frac0 * (STAND_TOP_Y - STAND_BASE_Y)
+		var y_out := STAND_BASE_Y + frac1 * (STAND_TOP_Y - STAND_BASE_Y)
+		var col := STAND_COLOR.lerp(CROWD_COLOR, frac0 * 0.5)
 		for i in range(segments):
 			var a0 := float(i) / segments * TAU
 			var a1 := float(i + 1) / segments * TAU
-			var p0 := Vector3(cos(a0) * r_in,  y, sin(a0) * r_in)
-			var p1 := Vector3(cos(a1) * r_in,  y, sin(a1) * r_in)
-			var p2 := Vector3(cos(a1) * r_out, y + 0.35, sin(a1) * r_out)
-			var p3 := Vector3(cos(a0) * r_out, y + 0.35, sin(a0) * r_out)
+			var p0 := Vector3(cos(a0) * r_in,  y_in,  sin(a0) * r_in)
+			var p1 := Vector3(cos(a1) * r_in,  y_in,  sin(a1) * r_in)
+			var p2 := Vector3(cos(a1) * r_out, y_out, sin(a1) * r_out)
+			var p3 := Vector3(cos(a0) * r_out, y_out, sin(a0) * r_out)
 			st.set_color(col)
 			st.set_normal(Vector3.UP)
 			st.add_vertex(p0)
+			st.add_vertex(p2)
 			st.add_vertex(p1)
-			st.add_vertex(p2)
 			st.add_vertex(p0)
-			st.add_vertex(p2)
 			st.add_vertex(p3)
+			st.add_vertex(p2)
 
 	var stands_inst := MeshInstance3D.new()
 	stands_inst.name = "MergedStands"
@@ -56,6 +58,7 @@ func _build_stands_batched() -> void:
 	var stand_mat := StandardMaterial3D.new()
 	stand_mat.vertex_color_use_as_albedo = true
 	stand_mat.roughness = 0.9
+	stand_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	stands_inst.material_override = stand_mat
 	add_child(stands_inst)
 
