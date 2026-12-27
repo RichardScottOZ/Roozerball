@@ -1,13 +1,38 @@
 [build-system]
-requires = ["setuptools>=42"]
+requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "roozerball"
-version = "0.1.0"
-description = "Roozerball game engine and Godot bridge"
-requires-python = ">=3.8"
+version = "0.7.0"
+description = "Roozerball tabletop future-sport game engine, Pygame GUI, and Godot 3D bridge"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.optional-dependencies]
+gui = ["pygame-ce>=2.5.0"]
+web = ["pygame-ce>=2.5.0", "pygbag>=0.9.0"]
+dev = ["pytest>=8.0", "ruff>=0.6.0", "mypy>=1.11.0"]
+
+[project.scripts]
+roozerball = "roozerball.__main__:main"
+roozerball-sim = "roozerball.sim:main"
+roozerball-bridge = "roozerball.godot_bridge:main"
+roozerball-season = "roozerball.season_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["roozerball*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true

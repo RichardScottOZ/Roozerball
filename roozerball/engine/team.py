@@ -4,7 +4,7 @@ Covers Rules H6-H9 (team roster generation) and D14 (substitutions).
 """
 from __future__ import annotations
 
-import random
+from roozerball.engine.rng import random
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -160,10 +160,30 @@ class Team:
         )
 
     def select_starting_lineup(self) -> None:
-        """Choose 10 from roster: 5 skaters, 2 catchers, 3 bikers."""
-        skaters = [f for f in self.roster if f.is_skater][:MAX_SKATERS]
-        catchers = [f for f in self.roster if f.is_catcher][:MAX_CATCHERS]
-        bikers = [f for f in self.roster if f.is_biker][:MAX_BIKERS]
+        """Choose top-rated 10 from roster: 5 skaters, 2 catchers, 3 bikers.
+
+        Starters are the highest-rated players at each role (including top
+        Speeders as well as Bruisers), leaving lower-rated players on the bench
+        as substitutes.
+        """
+        all_skaters = sorted(
+            (f for f in self.roster if f.is_skater),
+            key=lambda f: (f.overall_rating, f.base_speed, f.base_skill),
+            reverse=True,
+        )
+        all_catchers = sorted(
+            (f for f in self.roster if f.is_catcher),
+            key=lambda f: (f.overall_rating, f.base_skill),
+            reverse=True,
+        )
+        all_bikers = sorted(
+            (f for f in self.roster if f.is_biker),
+            key=lambda f: (f.overall_rating, f.base_skill),
+            reverse=True,
+        )
+        skaters = all_skaters[:MAX_SKATERS]
+        catchers = all_catchers[:MAX_CATCHERS]
+        bikers = all_bikers[:MAX_BIKERS]
 
         self.active_figures = skaters + catchers + bikers
         for f in self.active_figures:
@@ -174,11 +194,14 @@ class Team:
             f.is_on_field = False
 
     def get_available_substitute(self, figure_type: FigureType) -> Optional[Figure]:
-        """Find substitute of same type on bench (Rule D14)."""
-        for f in self.bench:
-            if f.figure_type == figure_type and f.is_ready_to_return():
-                return f
-        return None
+        """Find highest-rated ready substitute of same type on bench (Rule D14)."""
+        candidates = [
+            f for f in self.bench
+            if f.figure_type == figure_type and f.is_ready_to_return()
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda f: f.overall_rating)
 
     def substitute(self, original: Figure, replacement: Figure) -> None:
         if original in self.active_figures:

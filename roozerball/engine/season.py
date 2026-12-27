@@ -121,19 +121,19 @@ class Season:
                 figure.cycle_badly_damaged = False
                 messages.append(f"{figure.name}'s cycle repaired.")
 
-            # Badly injured = out for half season (5 games)
+            # Badly injured = out for half season (5 games).
+            # Only start a new 5-game suspension if not already serving one;
+            # otherwise tick down the existing suspension each game.
             injuries = getattr(figure, 'injuries', [])
-            if 'badly_injured' in injuries or 'broken_arm' in injuries:
-                figure.games_suspended = getattr(figure, 'games_suspended', 0) + 5
-                messages.append(f"{figure.name} out for {figure.games_suspended} games (badly injured).")
-
-            # Decrement suspension
             suspended = getattr(figure, 'games_suspended', 0)
             if suspended > 0:
                 figure.games_suspended = suspended - 1
                 if figure.games_suspended == 0:
                     messages.append(f"{figure.name} returns from injury!")
                     figure.injuries.clear()
+            elif 'badly_injured' in injuries or 'broken_arm' in injuries:
+                figure.games_suspended = 5
+                messages.append(f"{figure.name} out for {figure.games_suspended} games (badly injured).")
 
         # Fill empty slots
         active_count = len([f for f in team.roster if not getattr(f, 'games_suspended', 0)])
@@ -208,7 +208,7 @@ class Season:
                 games = record.figure_games.get(figure.name, 0)
                 if games < MIN_GAMES_FOR_PROGRESSION:
                     continue
-                if not figure.is_on_field or figure.status.value == 'dead':
+                if figure.status.value == 'dead':
                     continue
 
                 # +1 to skill, combat, or toughness (improve lowest stat)

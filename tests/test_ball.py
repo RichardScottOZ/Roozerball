@@ -44,8 +44,27 @@ class TestMoveBall(unittest.TestCase):
         ball = Ball(state=BallState.ON_TRACK, speed=4, ring=Ring.MIDDLE,
                     sector_index=5, turns_since_fired=0)
         visited = ball.move_ball()
-        # After decel, speed=2, moves clockwise 2 sectors
+        # After decel, speed=2, moves clockwise 2 squares
         self.assertEqual(len(visited), 2)
+
+    def test_move_steps_squares_not_whole_sectors(self):
+        """Rule C13: Ball moves one square per movement point, not one whole sector."""
+        ball = Ball(state=BallState.ON_TRACK, speed=6, ring=Ring.UPPER,
+                    sector_index=5, position=3, turns_since_fired=0)
+        visited = ball.move_ball()
+        # speed 6 - 2 = 4 squares on UPPER (4 squares/sector): pos 2, 1, 0 in sector 5, then pos 3 in sector 4
+        self.assertEqual(len(visited), 4)
+        self.assertEqual(visited[0]["sector"], 5)
+        self.assertEqual(visited[0]["position"], 2)
+        self.assertEqual((ball.sector_index, ball.position), (4, 3))
+
+    def test_dropped_ball_rolls_downhill_to_gutter(self):
+        """Rule C18: Dropped ball rolls downhill through lower rings to the gutter in one turn."""
+        ball = Ball(state=BallState.FIELDED, ring=Ring.UPPER, sector_index=2, position=2)
+        ball.drop()
+        visited = ball.move_ball()
+        self.assertEqual([v["ring"] for v in visited], [Ring.MIDDLE, Ring.LOWER])
+        self.assertEqual(ball.ring, Ring.FLOOR)
 
     def test_slip_down_on_even_turns(self):
         ball = Ball(state=BallState.ON_TRACK, speed=6, ring=Ring.UPPER,

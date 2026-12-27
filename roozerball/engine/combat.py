@@ -420,16 +420,43 @@ def resolve_swoop(swooper: Any, target: Any, board: Optional["Board"] = None) ->
 
     diff = abs(outcome.difference)
     outcome.brawl_result = get_brawl_result(diff)
+    outcome.assault_result = get_assault_result(diff)
 
     # Swooper automatically falls (G37, G53)
     swooper.fall()
     outcome.messages.append(f"{getattr(swooper,'name','?')} swoops and falls!")
 
-    # Swooper does NOT make toughness check (G43)
-    # Loser: toughness -1 penalty (G43)
+    # G43: Swooper does NOT make toughness check if swooper won;
+    # loser suffers toughness -1 penalty in addition to normal Skill Check column.
     info = get_skill_check_info(diff)
-    info['toughness_mod'] = info.get('toughness_mod', 0) - 1
-    _apply_skill_checks([target], info, outcome)
+    loser_info = dict(info)
+    loser_info['toughness_mod'] = loser_info.get('toughness_mod', 0) - 1
+
+    if outcome.winner_side == 'attacker':
+        _apply_skill_checks([target], loser_info, outcome)
+    elif outcome.winner_side == 'defender':
+        # Swooper lost (already fallen): roll toughness at -1 extra penalty
+        tough_val = getattr(swooper, 'toughness', 7)
+        tcheck = dice.toughness_check(tough_val, loser_info['toughness_mod'])
+        if not tcheck.success:
+            injury = dice.roll_injury_dice(
+                fatality=loser_info['fatality'], bdd=loser_info.get('bdd', False))
+            outcome.injuries[id(swooper)] = injury
+            outcome.messages.append(
+                f"{getattr(swooper,'name','?')} fails toughness ({tcheck.roll} vs {tcheck.target}): {injury.details}")
+        if info['who'] == 'all':
+            _apply_skill_checks([target], info, outcome)
+    else:
+        # Tie (diff 0): both check; swooper already fallen so checks toughness -1
+        tough_val = getattr(swooper, 'toughness', 7)
+        tcheck = dice.toughness_check(tough_val, loser_info['toughness_mod'])
+        if not tcheck.success:
+            injury = dice.roll_injury_dice(
+                fatality=loser_info['fatality'], bdd=loser_info.get('bdd', False))
+            outcome.injuries[id(swooper)] = injury
+            outcome.messages.append(
+                f"{getattr(swooper,'name','?')} fails toughness ({tcheck.roll} vs {tcheck.target}): {injury.details}")
+        _apply_skill_checks([target], loser_info, outcome)
 
     # vs biker: Decisive+ = auto cycle chart (G41)
     if getattr(target, 'is_biker', False):

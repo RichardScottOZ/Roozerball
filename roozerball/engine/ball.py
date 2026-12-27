@@ -4,13 +4,14 @@ Covers Rules A5-A10, C13-C19, D24-D31 (cannon firing, movement, fielding, hot ba
 """
 from __future__ import annotations
 
-import random
+from roozerball.engine.rng import random
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, NamedTuple, TYPE_CHECKING
 
 from roozerball.engine.constants import (
     BallState, BallTemp, Ring, TeamSide,
     BALL_DECEL_PER_TURN, BALL_MAX_TURNS, OFFENSE_LAP_LIMIT, SECTORS,
+    SQUARES_PER_RING,
 )
 from roozerball.engine import dice
 
@@ -49,6 +50,7 @@ class Ball:
     fielding_team: Optional[TeamSide] = None
     carried_sector_progress: int = 0
     stationary_goal_turns: int = 0
+    is_dropped: bool = False
 
     def fire_cannon(self) -> str:
         """Fire ball from cannon (Rule C13)."""
@@ -64,54 +66,95 @@ class Ball:
         self.laps_since_activation = 0
         self.carried_sector_progress = 0
         self.stationary_goal_turns = 0
+        self.is_dropped = False
         return f"Cannon fires! Ball at speed {self.speed} in sector {SECTORS[self.sector_index]}"
 
     def move_ball(self) -> List[dict]:
-        """Move unfielded ball (Rules C13-C14). Returns list of squares visited."""
+        """Move unfielded ball one square per speed point (Rules C13-C14, C18).
+
+        Returns list of squares visited along the ball's path this turn.
+        """
         if self.state not in (BallState.IN_CANNON, BallState.ON_TRACK):
             return []
 
-        self.turns_since_fired += 1
-        squares_visited = []
+        squares_visited: List[dict] = []
 
-        # Decelerate
+        # Rule C18: A dropped ball rolls downhill at speed 1 with downhill
+        # bonuses, reaching the gutter (Ring.FLOOR) the same turn if unfielded.
+        if self.is_dropped:
+            old_count = SQUARES_PER_RING[self.ring]
+            while self.ring.value > Ring.FLOOR.value:
+                next_ring = Ring(self.ring.value - 1)
+                new_count = SQUARES_PER_RING[next_ring]
+                self.position = min(new_count - 1, (self.position * new_count) // max(1, old_count))
+                self.ring = next_ring
+                old_count = new_count
+                if next_ring != Ring.FLOOR:
+                    squares_visited.append({
+                        'sector': self.sector_index,
+                        'ring': self.ring,
+                        'position': self.position,
+                    })
+            self.speed = 0
+            self.update_temperature()
+            if not squares_visited:
+                self.declare_dead()
+            return squares_visited
+
+        self.turns_since_fired += 1
+
+        # Decelerate by 2 at start of turn (Rule C14)
         self.speed = max(0, self.speed - BALL_DECEL_PER_TURN)
 
-        # Move clockwise (ball moves clockwise, opposite to players)
-        for _ in range(self.speed):
-            self.sector_index = (self.sector_index - 1) % 12  # clockwise
-            squares_visited.append({
-                'sector': self.sector_index, 'ring': self.ring,
-                'position': self.position
-            })
-
-        # Slip down half a square each turn
+        # Slip down half a square each turn (1 full ring every even turn) before moving (Rule C14)
         if self.turns_since_fired % 2 == 0 and self.ring.value > Ring.FLOOR.value:
-            new_ring_val = self.ring.value - 1
-            self.ring = Ring(new_ring_val)
+            old_count = SQUARES_PER_RING[self.ring]
+            new_ring = Ring(self.ring.value - 1)
+            new_count = SQUARES_PER_RING[new_ring]
+            self.position = min(new_count - 1, (self.position * new_count) // max(1, old_count))
+            self.ring = new_ring
             if self.state == BallState.IN_CANNON:
                 self.state = BallState.ON_TRACK
 
-        # After 7 turns → dead (Rule C14)
+        self.update_temperature()
+
+        # Move clockwise ONE SQUARE per movement point (Rule C13)
+        sq_count = SQUARES_PER_RING[self.ring]
+        for _ in range(self.speed):
+            self.position -= 1
+            if self.position < 0:
+                self.sector_index = (self.sector_index - 1) % 12  # clockwise
+                self.position = sq_count - 1
+            squares_visited.append({
+                'sector': self.sector_index,
+                'ring': self.ring,
+                'position': self.position,
+            })
+
+        # After 7 turns or speed 0 -> dead (Rule C14)
         if self.turns_since_fired >= BALL_MAX_TURNS or self.speed <= 0:
             self.declare_dead()
 
-        self.update_temperature()
         return squares_visited
 
-    def attempt_field(self, catcher: Any) -> FieldResult:
+    def attempt_field(
+        self,
+        catcher: Any,
+        opposing_nearby: int = 0,
+        temp_catcher_penalty: int = 0,
+    ) -> FieldResult:
         """Catcher attempts to field the ball (Rules D24-D31)."""
-        modifier = 0
+        modifier = -opposing_nearby + temp_catcher_penalty
         injury_result = None
 
         # Hot ball modifiers (Rule D26)
         if self.temperature == BallTemp.VERY_HOT and self.ring == Ring.CANNON:
-            modifier = -4
+            modifier -= 4
             injury_result = dice.roll_injury_dice(fatality=True, bdd=True)
         elif self.temperature == BallTemp.VERY_HOT:
-            modifier = -2
+            modifier -= 2
         elif self.temperature == BallTemp.HOT:
-            modifier = -1
+            modifier -= 1
 
         # Catcher chart (Rule D31)
         target = getattr(catcher, 'skill', 7) + modifier
@@ -119,10 +162,21 @@ class Ball:
         diff = roll - target
 
         if diff <= 0:
+            # Toughness check on hot/very hot upper-ring catch (Rule D26)
+            if injury_result is None and self.ring == Ring.UPPER:
+                if self.temperature == BallTemp.VERY_HOT:
+                    tcheck = dice.toughness_check(getattr(catcher, 'toughness', 7), -1)
+                    if not tcheck.success:
+                        injury_result = dice.roll_injury_dice(fatality=False)
+                elif self.temperature == BallTemp.HOT:
+                    tcheck = dice.toughness_check(getattr(catcher, 'toughness', 7), 0)
+                    if not tcheck.success:
+                        injury_result = dice.roll_injury_dice(fatality=False)
             # Caught!
             self.state = BallState.FIELDED
             self.carrier = catcher
             catcher.has_ball = True
+            self.is_dropped = False
             self.fielding_team = getattr(catcher, 'team', None)
             self.activation_sector = self.sector_index
             self.carried_sector_progress = 0
@@ -134,6 +188,7 @@ class Ball:
             bounce_loss = dice.roll_ball_bounce()
             self.speed = max(0, self.speed - bounce_loss)
             self.sector_index = dice.roll_direction()
+            self.position = min(self.position, SQUARES_PER_RING[self.ring] - 1)
             if self.temperature in (BallTemp.VERY_HOT, BallTemp.HOT):
                 injury_result = dice.roll_injury_dice(fatality=False)
                 self.temperature = BallTemp.WARM
@@ -154,6 +209,10 @@ class Ball:
             self.state = BallState.FIELDED
             self.carrier = figure
             figure.has_ball = True
+            self.is_dropped = False
+            if self.fielding_team is None:
+                self.fielding_team = getattr(figure, 'team', None)
+                self.activation_sector = self.sector_index
         return (result.success, result.roll)
 
     def drop(self) -> str:
@@ -163,6 +222,7 @@ class Ball:
         self.carrier = None
         self.state = BallState.ON_TRACK
         self.speed = 1
+        self.is_dropped = True
         self.carried_sector_progress = 0
         self.stationary_goal_turns = 0
         return "Ball dropped! Rolling downhill at speed 1"
@@ -171,6 +231,7 @@ class Ball:
         """Declare ball dead (Rule A10)."""
         self.state = BallState.DEAD
         self.speed = 0
+        self.is_dropped = False
         self.carried_sector_progress = 0
         self.stationary_goal_turns = 0
         if self.carrier:
@@ -218,11 +279,12 @@ class Ball:
         return False
 
     def update_temperature(self) -> None:
-        """Update temperature based on ring position (Rule C15)."""
+        """Update temperature based on ring position (Rule C15, D26)."""
         if self.ring == Ring.CANNON:
             self.temperature = BallTemp.VERY_HOT
         elif self.ring == Ring.UPPER:
-            self.temperature = BallTemp.HOT
+            # Top half of upper ring on first slip turn (turn 2) is Very Hot (Rule D26)
+            self.temperature = BallTemp.VERY_HOT if self.turns_since_fired == 2 else BallTemp.HOT
         elif self.ring == Ring.MIDDLE:
             self.temperature = BallTemp.WARM
         else:
@@ -246,3 +308,4 @@ class Ball:
         self.fielding_team = None
         self.carried_sector_progress = 0
         self.stationary_goal_turns = 0
+        self.is_dropped = False
