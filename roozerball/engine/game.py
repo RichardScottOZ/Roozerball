@@ -209,6 +209,12 @@ class Game:
     def is_human_side(self, side: Optional[TeamSide]) -> bool:
         return side is not None and side in self.human_sides
 
+    def _is_actively_human_combat(self, side: Optional[TeamSide]) -> bool:
+        return bool(
+            (self.interactive_mode or self.human_combat_target_callback is not None)
+            and self.is_human_side(side)
+        )
+
     def setup_match(self) -> None:
         """Generate teams and place the starting lineups."""
         for team in self.teams:
@@ -809,12 +815,17 @@ class Game:
                                     break
                             continue
 
+                        ctrl = self.controller_for(figure.team)
                         opponents = [
                             f for f in target_sq.figures_in_square()
                             if f is not figure
                             and getattr(f, 'team', None) != getattr(figure, 'team', None)
                             and getattr(f, 'is_standing', False)
-                            and (is_human_controlled or not getattr(f, 'is_biker', False))
+                            and (
+                                is_human_controlled
+                                or not getattr(f, 'is_biker', False)
+                                or ctrl.should_commit_foul(self, figure, f, "skater_attacks_biker")
+                            )
                         ]
                         if not opponents:
                             continue
@@ -893,6 +904,19 @@ class Game:
                 else:
                     attackers, defenders = visitor_figures, home_figures
 
+                # Rule B3: Outnumbered / aggressive ball carrier may swing the ball as a weapon (+2, foul risk)
+                for side_figs, opp_figs in ((attackers, defenders), (defenders, attackers)):
+                    for bf in side_figs:
+                        if (
+                            getattr(bf, 'has_ball', False)
+                            and not self._is_actively_human_combat(bf.team)
+                            and len(side_figs) <= len(opp_figs)
+                            and self.controller_for(bf.team).should_commit_foul(
+                                self, bf, opp_figs[0], "ball_as_weapon"
+                            )
+                        ):
+                            bf.use_ball_as_weapon = True
+
                 outcome = resolve_brawl(attackers, defenders, board=self.board)
                 if outcome.winner_side == 'attacker':
                     self._bump_stat(f"brawls_won_{attackers[0].team.value}")
@@ -919,6 +943,9 @@ class Game:
                 ctrl = square.controlling_team()
                 if ctrl is not None:
                     messages.append(f"Square {square} controlled by {ctrl.value} during combat.")
+
+        # Rules B6/B10, G55-G56: Occasional tactical fouls (cheap-shot on fallen opponent or hitting enemy biker)
+        messages.extend(self._resolve_opportunistic_fouls_phase())
 
         self._record_messages(messages)
         return PhaseResult(Phase.COMBAT, messages)
@@ -1175,7 +1202,11 @@ class Game:
     def _apply_combat_penalties(self, outcome: Any) -> List[str]:
         messages: List[str] = []
         for figure, infraction in outcome.penalties:
-            event = self.penalties.check_infraction(figure, infraction)
+            event = self.penalties.check_infraction(
+                figure,
+                infraction,
+                ball_sector=self.ball.sector_index,
+            )
             if event.detected:
                 messages.append(self._enforce_penalty(event))
             else:
@@ -2226,6 +2257,10 @@ class Game:
             chart = dice.roll_cycle_chart(-1)
             messages.append(f"{biker.name} auto-rolls cycle chart (man-to-man): {chart.details}")
             if chart.thrown:
+                partner = getattr(biker, 'man_to_man_partner', None)
+                if partner is not None:
+                    partner.end_man_to_man()
+                biker.end_man_to_man()
                 biker.fall()
                 biker.feet_down = True
                 messages.append(f"{biker.name} thrown from bike in man-to-man!")
@@ -2490,16 +2525,83 @@ class Game:
             return messages
         # E25: if biker in man-to-man, auto-roll cycle chart at -1
         messages.extend(self._check_biker_combat_legality(biker))
-        # E23: doubled penalties for attacker hitting a biker are already
-        # handled via MOD_SKATER_HIT_BIKER in combat.py
-        # E26: if biker wins and stays to fight, penalty check
-        if getattr(biker, 'status', None) == FigureStatus.STANDING and biker.has_fought:
-            event = self.penalties.check_infraction(
-                biker, "biker_combat_stay",
-                ball_sector=self.ball.sector_index,
-            )
-            if event.detected:
-                messages.append(self._enforce_penalty(event))
+        return messages
+
+    def _resolve_opportunistic_fouls_phase(self) -> List[str]:
+        """Rules B6/B7/B10, G55-G56: Unfought AI figures occasionally gamble on illegal fouls."""
+        if self.current_initiative_sector is None:
+            return []
+        messages: List[str] = []
+        fouled_targets: set[int] = set()
+        for sector_index in self.board.get_initiative_order(self.current_initiative_sector):
+            for square in self.board.squares_in_initiative_order(sector_index):
+                local_figs = square.figures_in_square()
+                if not local_figs:
+                    continue
+                contact_squares = [square] + [
+                    adj for adj in self.board._counterclockwise_adjacent_squares(square)
+                    if self.board.are_in_base_to_base_contact(square, adj)
+                ]
+                nearby_figs = [f for sq in contact_squares for f in sq.figures_in_square()]
+                for attacker in list(local_figs):
+                    if (
+                        not attacker.is_on_field
+                        or not attacker.can_fight
+                        or getattr(attacker, 'has_ball', False)
+                        or getattr(attacker, 'opted_out_of_combat', False)
+                        or self._is_actively_human_combat(attacker.team)
+                    ):
+                        continue
+                    is_atk_biker = getattr(attacker, 'is_biker', False)
+                    if is_atk_biker and getattr(attacker, 'feet_down', False):
+                        continue
+                    ctrl = self.controller_for(attacker.team)
+                    foul_target = None
+                    foul_type = ""
+                    for opp in nearby_figs:
+                        if opp.team == attacker.team or not opp.is_on_field or id(opp) in fouled_targets:
+                            continue
+                        if is_atk_biker:
+                            # Rule B7: Biker clotheslining an opposing standing skater/catcher
+                            if not getattr(opp, 'is_biker', False) and opp.is_standing:
+                                if ctrl.should_commit_foul(self, attacker, opp, "biker_attacks"):
+                                    foul_target = opp
+                                    foul_type = "biker_attacks"
+                                    break
+                        else:
+                            if getattr(opp, 'is_biker', False) and opp.is_standing:
+                                if ctrl.should_commit_foul(self, attacker, opp, "skater_attacks_biker"):
+                                    foul_target = opp
+                                    foul_type = "skater_attacks_biker"
+                                    break
+                            elif getattr(opp, 'is_fallen', False):
+                                if ctrl.should_commit_foul(self, attacker, opp, "attack_fallen"):
+                                    foul_target = opp
+                                    foul_type = "attack_fallen"
+                                    break
+                    if foul_target is None:
+                        continue
+                    fouled_targets.add(id(foul_target))
+                    target_sq = self.board.find_square_of_figure(foul_target) or square
+                    attacker.has_fought = True
+                    foul_target.has_fought = True
+                    if self.endurance_enabled and not is_atk_biker:
+                        attacker.endurance_used += 1
+                        attacker.update_fatigue()
+                    messages.append(
+                        f"Dirty play! {attacker.name} commits {foul_type.replace('_', ' ')} on {foul_target.name}!"
+                    )
+                    outcome = resolve_brawl([attacker], [foul_target], board=self.board)
+                    messages.extend(outcome.messages)
+                    messages.extend(self._apply_outcome_injuries(outcome))
+                    messages.extend(self._apply_combat_penalties(outcome))
+                    messages.extend(self._handle_dropped_balls(square))
+                    if target_sq is not square:
+                        messages.extend(self._handle_dropped_balls(target_sq))
+                    if getattr(foul_target, 'is_biker', False):
+                        messages.extend(self._apply_biker_combat_consequences(foul_target, outcome))
+                    if is_atk_biker:
+                        messages.extend(self._apply_biker_combat_consequences(attacker, outcome))
         return messages
 
     # -----------------------------------------------------------------------
@@ -2849,6 +2951,15 @@ class Game:
 
                     assaulted_targets.add(id(target_sq))
                     self._bump_stat(f"assaults_{atk_side.value}")
+                    for bf in attackers[:4]:
+                        if (
+                            getattr(bf, 'has_ball', False)
+                            and not self._is_actively_human_combat(bf.team)
+                            and self.controller_for(bf.team).should_commit_foul(
+                                self, bf, defenders[0], "ball_as_weapon"
+                            )
+                        ):
+                            bf.use_ball_as_weapon = True
                     outcome = resolve_assault(attackers, defenders, board=self.board)
                     for participant in attackers[:4] + defenders[:4]:
                         participant.has_fought = True

@@ -73,6 +73,15 @@ class Controller:
     ) -> bool:
         return True
 
+    def should_commit_foul(
+        self,
+        game: "Game",
+        attacker: Any,
+        target: Any,
+        foul_type: str,
+    ) -> bool:
+        return False
+
     def choose_packs(
         self,
         game: "Game",
@@ -560,3 +569,51 @@ class AIController(Controller):
         if target <= 4 and can_hold and (shooter.is_fallen or square.ring != Ring.UPPER):
             return False
         return True
+
+    def should_commit_foul(
+        self,
+        game: "Game",
+        attacker: Any,
+        target: Any,
+        foul_type: str,
+    ) -> bool:
+        """Decide whether to gamble on an occasional illegal play (Rules B3, B6, B10, B14)."""
+        team = game.team_for_side(attacker.team)
+        # Don't risk leaving the team 3+ players short-handed
+        if len(team.penalty_box) >= 2:
+            return False
+        # Avoid fouling out near ejection limit unless aggressive
+        if (
+            self.profile != "aggressive"
+            and getattr(attacker, "penalty_count", 0) >= game.penalties.ejection_threshold - 1
+        ):
+            return False
+        # Never risk an offense-side penalty in the goal sector when about to score (Rule B9 negates goals!)
+        if (
+            game.ball.is_activated
+            and game.ball.activation_team == attacker.team
+            and getattr(attacker, "sector_index", None) == game.goal_sector_for_team(attacker.team)
+        ):
+            return False
+
+        if self.profile == "aggressive":
+            prob = 0.08
+        elif self.profile == "defensive":
+            prob = 0.012
+        else:
+            prob = 0.032
+
+        # Far side of track away from Tower Controller (Rule B14: -2 ref roll!)
+        atk_sec = getattr(attacker, "sector_index", None)
+        ball_sec = getattr(game.ball, "sector_index", None)
+        if atk_sec is not None and ball_sec is not None and game._sector_gap(atk_sec, ball_sec) >= 5:
+            prob += 0.035
+
+        # High-value target: opposing ball carrier or biker towing skaters / carrier
+        target_towing = getattr(target, "towing", [])
+        if getattr(target, "has_ball", False) or any(getattr(t, "has_ball", False) for t in target_towing):
+            prob += 0.075
+        elif foul_type == "skater_attacks_biker" and target_towing:
+            prob += 0.03
+
+        return rng.random.random() < prob

@@ -327,6 +327,8 @@ def _log_entry_style(entry: str) -> Tuple[Tuple[int, int, int], bool]:
         return (90, 220, 255), False
     if "to penalty box" in low or "ejected" in low:
         return TEXT_DANGER, True
+    if "dirty play!" in low:
+        return (255, 165, 60), False
     return TEXT_SECONDARY, False
 
 

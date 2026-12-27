@@ -191,9 +191,20 @@ def calculate_combat_modifiers(
 
     # Penalty checks for illegal actions
     for f in attacker_figures:
+        # Ball as weapon (B3)
+        if getattr(f, 'has_ball', False) and getattr(f, 'use_ball_as_weapon', False):
+            f.use_ball_as_weapon = False
+            atk_mod += 2
+            atk_mods.append(('Ball as weapon (illegal)', 2))
+            penalties.append((f, 'ball_as_weapon'))
+
+        # Biker attacking (B7)
+        if getattr(f, 'is_biker', False):
+            penalties.append((f, 'biker_attacks'))
+
         # Attacking fallen figure (G55)
         for d in defender_figures:
-            if getattr(d, 'status', None) == FigureStatus.FALLEN:
+            if getattr(d, 'is_fallen', False):
                 atk_mod += MOD_ATTACK_FALLEN
                 atk_mods.append(('Attack fallen (illegal)', MOD_ATTACK_FALLEN))
                 penalties.append((f, 'attack_fallen'))
@@ -206,6 +217,13 @@ def calculate_combat_modifiers(
                     atk_mods.append(('Skater hits biker (illegal)', MOD_SKATER_HIT_BIKER))
                     penalties.append((f, 'skater_attacks_biker'))
 
+    for d in defender_figures:
+        if getattr(d, 'has_ball', False) and getattr(d, 'use_ball_as_weapon', False):
+            d.use_ball_as_weapon = False
+            def_mod += 2
+            def_mods.append(('Ball as weapon (illegal)', 2))
+            penalties.append((d, 'ball_as_weapon'))
+
     return atk_mod, def_mod, atk_mods, def_mods, penalties
 
 
@@ -215,17 +233,19 @@ def _apply_skill_checks(
     """Apply skill checks and toughness checks to figures based on combat result."""
     for f in figures:
         skill_val = getattr(f, 'skill', 7)
+        already_fallen = getattr(f, 'is_fallen', False)
 
-        if info['auto_fall']:
-            f.fall()
-            outcome.messages.append(f"{getattr(f,'name','?')} auto-falls!")
-        else:
-            result = dice.skill_check(skill_val, info['skill_mod'])
-            outcome.skill_check_results[id(f)] = (result.success, result.roll)
-            if not result.success:
+        if not already_fallen:
+            if info['auto_fall']:
                 f.fall()
-                outcome.messages.append(
-                    f"{getattr(f,'name','?')} fails skill check ({result.roll} vs {result.target}) — falls!")
+                outcome.messages.append(f"{getattr(f,'name','?')} auto-falls!")
+            else:
+                result = dice.skill_check(skill_val, info['skill_mod'])
+                outcome.skill_check_results[id(f)] = (result.success, result.roll)
+                if not result.success:
+                    f.fall()
+                    outcome.messages.append(
+                        f"{getattr(f,'name','?')} fails skill check ({result.roll} vs {result.target}) — falls!")
 
         # Toughness check for fallen figures
         if getattr(f, 'is_fallen', False):
@@ -478,6 +498,8 @@ def _pair_man_to_man(
     pairs = min(len(winners), len(losers))
     for i in range(pairs):
         w, l = winners[i], losers[i]
+        if getattr(w, 'is_fallen', False) or getattr(l, 'is_fallen', False):
+            continue
         w.start_man_to_man(l)
         l.start_man_to_man(w)
         outcome.man_to_man_pairs.append((w, l))

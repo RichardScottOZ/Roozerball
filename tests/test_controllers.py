@@ -84,6 +84,42 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("failed to move into a new sector", " ".join(res.messages))
         self.assertEqual(game.ball.state, BallState.FIELDED)
 
+    def test_opportunistic_foul_triggers_referee_check_and_penalty_box(self):
+        """AI tactical foul against a fallen opponent runs referee detection and penalty enforcement."""
+        from unittest.mock import patch
+        from roozerball.engine.constants import FigureStatus
+
+        game = Game(
+            "Home",
+            "Visitor",
+            seed=12,
+            home_controller=AIController.from_spec("normal:aggressive"),
+        )
+        game.board.clear_all_figures()
+        game.board.clear_figure_positions(game.all_figures(include_benched=True))
+
+        attacker = next(f for f in game.home_team.active_figures if f.is_skater)
+        fallen = next(f for f in game.visitor_team.active_figures if f.is_skater)
+        fallen.fall()
+        self.assertEqual(fallen.status, FigureStatus.FALLEN)
+
+        game.board.place_figure(attacker, 4, Ring.LOWER, 0)
+        game.board.place_figure(fallen, 4, Ring.LOWER, 0)
+        game.current_initiative_sector = 4
+
+        with patch.object(game.home_controller, "should_commit_foul", return_value=True):
+            with patch("roozerball.engine.penalties.dice.referee_check") as mock_ref:
+                mock_ref.return_value.success = True
+                mock_ref.return_value.roll = 5
+                mock_ref.return_value.target = 8
+                res = game.execute_combat_phase()
+
+        joined = " ".join(res.messages)
+        self.assertIn("Dirty play!", joined)
+        self.assertIn("to penalty box for 3 min", joined)
+        self.assertIn(attacker, game.home_team.penalty_box)
+        self.assertFalse(attacker.is_on_field)
+
 
 if __name__ == "__main__":
     unittest.main()
