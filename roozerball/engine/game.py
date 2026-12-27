@@ -1559,7 +1559,7 @@ class Game:
             self.ball.stationary_goal_turns = 0
             return []
 
-        is_attacking_goal = current_square.is_goal and current_square.goal_side == self.opponent_side(initial_carrier.team)
+        is_attacking_goal = self._scoring_distance(current_square, initial_carrier.team) is not None
         if is_attacking_goal:
             self.ball.stationary_goal_turns += 1
             if self.ball.stationary_goal_turns <= 2:
@@ -2117,8 +2117,10 @@ class Game:
     # -----------------------------------------------------------------------
 
     def _attach_tow_bar(self, biker: Any, skater: Any) -> List[str]:
-        """Rule E9-E11: Attach skater to biker tow bar."""
+        """Rule E9-E11, E14: Attach skater to biker tow bar."""
         messages: List[str] = []
+        if getattr(skater, 'released_tow_bar_this_turn', False):
+            return messages
         if len(getattr(biker, 'towing', [])) >= 3:
             messages.append(f"{biker.name} already towing max 3 skaters.")
             return messages
@@ -2377,6 +2379,8 @@ class Game:
                 continue
             if getattr(fig, 'is_towed', False):
                 continue
+            if getattr(fig, 'released_tow_bar_this_turn', False):
+                continue
             if not fig.is_standing:
                 continue
             candidates.append(fig)
@@ -2410,9 +2414,13 @@ class Game:
                 messages.append(f"{skater.name} towed to {destination}.")
                 if skater.has_ball and origin is not None:
                     messages.extend(self._update_ball_carrier_progress(skater, origin, destination))
-                    # Detach towed carrier once ball is activated near goal so they can shoot!
+                    # Detach towed carrier once ball is activated on approach to goal so they can climb & shoot!
                     goal_sec = self.goal_sector_for_team(skater.team)
-                    if self.ball.is_activated and self._sector_gap(destination.sector_index, goal_sec) <= 2:
+                    if (
+                        self.ball.is_activated
+                        and self.ball.activation_team == skater.team
+                        and self.board.sector_distance(destination.sector_index, goal_sec) <= 3
+                    ):
                         messages.extend(self._detach_tow_bar(skater))
             else:
                 messages.extend(self._detach_tow_bar(skater))
@@ -2420,11 +2428,12 @@ class Game:
         return messages
 
     def _process_post_move_tow_grabs(self, biker: Any, destination: Square) -> List[str]:
-        """E11: Skaters at destination can grab bar after bike arrives."""
+        """E11/E14: Skaters at destination can grab bar after bike arrives (if they didn't just release)."""
         messages: List[str] = []
         if len(getattr(biker, 'towing', [])) >= 3:
             return messages
         team = getattr(biker, 'team', None)
+        candidates = []
         for fig in destination.figures_in_square():
             if fig is biker:
                 continue
@@ -2434,7 +2443,24 @@ class Game:
                 continue
             if getattr(fig, 'is_towed', False):
                 continue
+            if getattr(fig, 'released_tow_bar_this_turn', False):
+                continue
             if not fig.is_standing:
+                continue
+            candidates.append(fig)
+
+        if not candidates:
+            return messages
+
+        chosen = None
+        if self.human_tow_bar_callback is not None and self.is_human_side(team):
+            chosen = self.human_tow_bar_callback(biker, candidates)
+        elif team is not None:
+            chosen = self.controller_for(team).choose_tow_bar(self, biker, candidates)
+
+        attach_list = chosen if chosen is not None else candidates
+        for fig in attach_list:
+            if fig not in candidates:
                 continue
             messages.extend(self._attach_tow_bar(biker, fig))
             if len(biker.towing) >= 3:

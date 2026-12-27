@@ -302,23 +302,28 @@ class AIController(Controller):
                 ),
             )
 
-        must_leave_goal = (
-            current_square.sector_index == goal_sector
-            and game.ball.stationary_goal_turns >= 2
-        )
-        candidates = (
-            [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
-            if must_leave_goal else reachable
-        )
+        def _is_legal_b2_move(sq: "Square") -> bool:
+            if sq.sector_index != current_square.sector_index:
+                return True
+            if game.ball.stationary_goal_turns >= 2:
+                return False
+            return game._scoring_distance(sq, figure.team) is not None
+
+        candidates = [sq for sq in reachable if _is_legal_b2_move(sq)] or reachable
+
+        def _shot_quality(sq: "Square") -> int:
+            dist = game._scoring_distance(sq, figure.team)
+            return (3 - dist) if dist is not None else 0
+
         return max(
             candidates,
             key=lambda sq: (
-                _activates_on(sq) and game._scoring_distance(sq, figure.team) == 0,
-                -self._enemy_count(sq, figure.team) if (self.difficulty == "hard" and game._scoring_distance(sq, figure.team) == 0) else 0,
-                _activates_on(sq) and game._scoring_distance(sq, figure.team) is not None,
+                _activates_on(sq) and _shot_quality(sq) == 3,
+                -self._enemy_count(sq, figure.team) if (self.difficulty == "hard" and _shot_quality(sq) > 0) else 0,
+                _activates_on(sq) and _shot_quality(sq),
                 _activates_on(sq),
                 -game.board.sector_distance(sq.sector_index, goal_sector),
-                sq.ring == Ring.UPPER,
+                sq.ring.value if game.board.sector_distance(sq.sector_index, goal_sector) <= 4 else (sq.ring == Ring.UPPER),
             ),
         )
 
@@ -390,6 +395,17 @@ class AIController(Controller):
         current_square: "Square",
         reachable: List["Square"],
     ) -> Optional["Square"]:
+        if getattr(skater, "released_tow_bar_this_turn", False):
+            return None
+        if (
+            getattr(skater, "has_ball", False)
+            and game.ball.is_activated
+            and game.ball.activation_team == skater.team
+            and game.board.sector_distance(
+                current_square.sector_index, game.goal_sector_for_team(skater.team)
+            ) <= 4
+        ):
+            return None
         # Rule E11: A skater can finish on/behind an ALREADY-MOVED bike to grab tow bar
         moved_biker_sqs = [
             game.board.find_square_of_figure(b)
@@ -496,11 +512,28 @@ class AIController(Controller):
     ) -> Optional[List[Any]]:
         if not candidates:
             return []
+        goal_sec = game.goal_sector_for_team(biker.team)
+        filtered = []
+        for f in candidates:
+            if getattr(f, "released_tow_bar_this_turn", False):
+                continue
+            # Don't trap an activated ball carrier on a middle-ring bike right in front of goal!
+            if (
+                getattr(f, "has_ball", False)
+                and game.ball.is_activated
+                and game.ball.activation_team == f.team
+                and f.sector_index is not None
+                and game.board.sector_distance(f.sector_index, goal_sec) <= 4
+            ):
+                continue
+            filtered.append(f)
+        if not filtered:
+            return []
         if self.difficulty == "easy":
-            return candidates[:1]
-        # Prioritise towing the ball carrier and high-skill skaters (up to 2 on Hard so bike stays fast)
+            return filtered[:1]
+        # Prioritise towing the ball carrier (when far from goal / activating) and high-skill skaters
         ranked = sorted(
-            candidates,
+            filtered,
             key=lambda f: (getattr(f, "has_ball", False), f.skill, f.speed),
             reverse=True,
         )

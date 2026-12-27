@@ -328,7 +328,7 @@ class GamePhaseTests(unittest.TestCase):
             f.has_moved = True
         self.game.current_initiative_sector = 2
 
-        with patch("roozerball.engine.combat.dice.roll_2d6", side_effect=[12, 2]):
+        with patch("roozerball.engine.combat.dice.roll_2d6", side_effect=[12, 2, 4, 4, 4]):
             with patch("roozerball.engine.combat.dice.skill_check", return_value=CheckResult(True, 4, 8)):
                 cb = self.game.execute_combat_phase()
 
