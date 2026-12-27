@@ -44,6 +44,7 @@ def run_simulation(
             home_controller=home_ctrl,
             visitor_controller=vis_ctrl,
             auto_substitutions=auto_substitutions,
+            undo_enabled=False,
         )
         if time_compression:
             game.set_time_compression(True)

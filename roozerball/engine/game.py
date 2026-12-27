@@ -65,8 +65,18 @@ from roozerball.engine.constants import (
     MAX_CATCHERS,
     MAX_BIKERS,
 )
+from pathlib import Path
 from roozerball.engine.controllers import AIController, Controller
 from roozerball.engine.penalties import PenaltyEvent, PenaltySystem
+from roozerball.engine.persistence import (
+    GameEvent,
+    classify_message_event,
+    compute_match_stats,
+    game_to_dict,
+    load_game_json,
+    restore_game_from_dict,
+    save_game_json,
+)
 from roozerball.engine.scoring import attempt_score, check_scoring_penalties
 from roozerball.engine.team import StretcherBearer, Team
 
@@ -105,6 +115,7 @@ class PhaseResult:
 
     phase: Phase
     messages: List[str] = field(default_factory=list)
+    events: List[GameEvent] = field(default_factory=list)
 
 
 class Game:
@@ -122,6 +133,8 @@ class Game:
         home_controller: Optional[Controller] = None,
         visitor_controller: Optional[Controller] = None,
         human_sides: Optional[set[TeamSide]] = None,
+        interactive_mode: bool = False,
+        undo_enabled: bool = True,
     ) -> None:
         # Deterministic replays: seeding happens before teams are generated
         # so the same seed reproduces rosters *and* every dice roll.
@@ -135,6 +148,16 @@ class Game:
         self.home_controller: Controller = home_controller or AIController()
         self.visitor_controller: Controller = visitor_controller or AIController()
         self.human_sides: set[TeamSide] = set(human_sides) if human_sides is not None else {TeamSide.HOME}
+        self.interactive_mode = interactive_mode
+        self.undo_enabled = undo_enabled
+        self.pending_decision: Optional[Dict[str, Any]] = None
+        self._interactive_cursor: Optional[Dict[str, Any]] = None
+        self._interactive_shot_choice: Optional[bool] = None
+        self._decision_seq: int = 0
+        self._undo_stack: List[Dict[str, Any]] = []
+        self._redo_stack: List[Dict[str, Any]] = []
+        self.events: List[GameEvent] = []
+        self._stats_counters: Dict[str, int] = {}
         self.board = Board()
         self.ball = Ball()
         self.penalties = PenaltySystem()
@@ -193,14 +216,89 @@ class Game:
             team.select_starting_lineup()
         self._reset_field("Kickoff setup")
         self.log.clear()
+        self.events.clear()
+        self._stats_counters.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.pending_decision = None
+        self._interactive_cursor = None
         self._log("Match ready.")
 
+    def _push_undo_snapshot(self) -> None:
+        if not self.undo_enabled:
+            return
+        self._undo_stack.append(game_to_dict(self, include_rng=True))
+        if len(self._undo_stack) > 40:
+            self._undo_stack = self._undo_stack[-40:]
+        self._redo_stack.clear()
+
+    @property
+    def can_undo(self) -> bool:
+        return len(self._undo_stack) > 0
+
+    @property
+    def can_redo(self) -> bool:
+        return len(self._redo_stack) > 0
+
+    def undo(self) -> bool:
+        """Step backward one phase or player decision."""
+        if not self._undo_stack:
+            return False
+        self._redo_stack.append(game_to_dict(self, include_rng=True))
+        snap = self._undo_stack.pop()
+        restore_game_from_dict(self, snap)
+        return True
+
+    def redo(self) -> bool:
+        """Re-apply a previously undone phase or decision."""
+        if not self._redo_stack:
+            return False
+        self._undo_stack.append(game_to_dict(self, include_rng=True))
+        snap = self._redo_stack.pop()
+        restore_game_from_dict(self, snap)
+        return True
+
+    def to_dict(self, *, include_rng: bool = True) -> Dict[str, Any]:
+        return game_to_dict(self, include_rng=include_rng)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Game":
+        game = cls(
+            home_name=data["home_team"]["name"],
+            visitor_name=data["visitor_team"]["name"],
+        )
+        return restore_game_from_dict(game, data)
+
+    def save_json(self, path: str | Path) -> Path:
+        return save_game_json(self, path)
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "Game":
+        return load_game_json(path)
+
+    def match_stats(self) -> Dict[str, Any]:
+        return compute_match_stats(self)
+
+    def _bump_stat(self, key: str, delta: int = 1) -> None:
+        self._stats_counters[key] = self._stats_counters.get(key, 0) + delta
+
     def advance_phase(self) -> PhaseResult:
-        """Advance to and execute the next phase."""
+        """Advance to and execute the next phase (pauses when pending_decision is active)."""
+        if self.pending_decision is not None:
+            result = PhaseResult(
+                self.current_phase or Phase.MOVEMENT,
+                ["Awaiting player decision."],
+            )
+            self.last_phase_result = result
+            return result
+
         if self.game_over:
             result = PhaseResult(Phase.SCORING, ["Game over"])
             self.last_phase_result = result
             return result
+
+        self._push_undo_snapshot()
+        ev_start = len(self.events)
 
         self.phase_index = (self.phase_index + 1) % len(PHASE_ORDER)
         phase = PHASE_ORDER[self.phase_index]
@@ -219,16 +317,19 @@ class Game:
         else:
             result = self.execute_scoring_phase()
 
+        result.events = list(self.events[ev_start:])
         self.last_phase_result = result
         return result
 
     def play_turn(self) -> List[PhaseResult]:
-        """Execute phases until the current turn reaches scoring."""
+        """Execute phases until the current turn reaches scoring (or pauses on a pending decision)."""
         results: List[PhaseResult] = []
         starting_turn = self.turn_number
         while not self.game_over:
             result = self.advance_phase()
             results.append(result)
+            if self.pending_decision is not None:
+                break
             if result.phase == Phase.SCORING and self.turn_number > starting_turn:
                 break
         return results
@@ -391,6 +492,17 @@ class Game:
                         if not any(f.has_ball or f.is_biker for f in pack):
                             messages.extend(self._move_pack(pack))
 
+        if self.ball.carrier is not None:
+            self._bump_stat(f"possession_{self.ball.carrier.team.value}")
+
+        self._interactive_cursor = {
+            "initial_carrier": initial_carrier,
+            "initial_sector": initial_sector,
+        }
+        return self._continue_movement_phase(messages)
+
+    def _continue_movement_phase(self, messages: List[str]) -> PhaseResult:
+        assert self.current_initiative_sector is not None
         for figure in self.board.figures_in_initiative_order(self.current_initiative_sector):
             if not figure.is_on_field or figure.is_out_of_play or figure.has_moved:
                 continue
@@ -403,12 +515,9 @@ class Game:
             if current_square is None:
                 continue
 
-            # Backwards compatibility for callers/tests that set status directly
-            # without calling Figure.fall().
             if figure.status == FigureStatus.FALLEN and not getattr(figure, "needs_stand_up", False):
                 figure.needs_stand_up = True
             if getattr(figure, "needs_stand_up", False):
-                # Rule F13: fallen ball carrier may hand off instead of standing
                 if figure.has_ball:
                     handoff_msgs = self._check_handoff_opportunity(figure)
                     if handoff_msgs:
@@ -418,21 +527,16 @@ class Game:
                 messages.extend(self._attempt_stand(figure))
                 continue
 
-            # E6/E7: Bikers can choose speed 2..12; throttle to <=6 when changing
-            # rings helps pick up teammates or steer around traffic.
             is_biker = getattr(figure, 'is_biker', False)
             if is_biker and not getattr(figure, 'towing', []):
                 self._select_biker_speed(figure, current_square)
 
-            # E11: process tow bar grabs before move
             if is_biker:
                 messages.extend(self._process_tow_bar_grabs_before_move(figure, current_square))
 
-            # E3: check if biker first-square-straight is blocked
             if is_biker:
                 options = self._movement_options_with_costs(figure, current_square)
                 if not options:
-                    # First-square-straight blocked; skill check to bypass
                     bypass = dice.skill_check(getattr(figure, 'skill', 7))
                     if bypass.success:
                         messages.append(f"{figure.name} navigates around blockage ({bypass.roll} vs {bypass.target}).")
@@ -443,96 +547,194 @@ class Game:
                             figure.feet_down = True
                         continue
 
+            # Non-blocking interactive pause for human-controlled figures (v0.4+)
+            if self.interactive_mode and self.is_human_side(figure.team):
+                options = self._movement_options_with_costs(figure, current_square)
+                if options:
+                    self._decision_seq += 1
+                    self.pending_decision = {
+                        "id": self._decision_seq,
+                        "type": "movement",
+                        "team": figure.team.value,
+                        "figure": figure.name,
+                        "figure_type": figure.figure_type.value,
+                        "has_ball": figure.has_ball,
+                        "origin": {
+                            "sector": current_square.sector_index,
+                            "ring": current_square.ring.name.lower(),
+                            "position": current_square.position,
+                        },
+                        "options": [
+                            {
+                                "index": idx,
+                                "sector": sq.sector_index,
+                                "ring": sq.ring.name.lower(),
+                                "position": sq.position,
+                                "cost": cost,
+                                "is_goal": sq.is_goal,
+                            }
+                            for idx, (sq, cost) in enumerate(options)
+                        ],
+                    }
+                    self._record_messages(messages)
+                    return PhaseResult(Phase.MOVEMENT, messages)
+
             destination = self.choose_movement_destination(figure, current_square)
             if destination is None:
+                figure.has_moved = True  # figure chose to hold position this turn
                 if is_biker and getattr(figure, 'feet_down', False):
-                    figure.feet_down = True  # keep feet_down if didn't move
+                    figure.feet_down = True
                 continue
-            if not self._is_legal_movement_destination(figure, current_square, destination):
-                messages.extend(self._handle_illegal_movement(figure, current_square, destination))
-                continue
-            if self._is_biker_goal_restricted_square(figure, destination):
-                event = self.penalties.check_infraction(
-                    figure,
-                    "biker_near_goal",
-                    ball_sector=self.ball.sector_index,
-                )
-                if event.detected:
-                    messages.append(self._enforce_penalty(event))
-                else:
-                    messages.append(event.message)
-                continue
+            messages.extend(self._apply_figure_move(figure, current_square, destination))
 
-            origin = current_square
-
-            # G39: track ring before movement for swoop detection
-            if origin.ring is not None:
-                figure.moved_from_ring = origin.ring
-
-            if self.board.move_figure(figure, destination):
-                figure.has_moved = True
-                if getattr(figure, 'must_chase_lap', False) and destination.sector_index != origin.sector_index:
-                    figure.must_chase_lap = False
-                # F26: move carried injured teammate along with carrier
-                carried = getattr(figure, 'is_carrying', None)
-                if carried is not None:
-                    if self.board.move_figure(carried, destination):
-                        messages.append(f"{figure.name} carries {carried.name} to {destination}.")
-                    access_sector = 0 if figure.team == TeamSide.HOME else 6
-                    if destination.sector_index == access_sector and destination.ring in (Ring.FLOOR, Ring.LOWER):
-                        carried.is_on_field = False
-                        carried.is_being_carried = False
-                        carried.carried_by = None
-                        figure.is_carrying = None
-                        self._remove_from_board(carried)
-                        messages.append(f"{carried.name} handed off to infield medics.")
-                messages.append(
-                    f"{figure.name} moves {self.board.get_sector(origin.sector_index).name}"
-                    f"→{self.board.get_sector(destination.sector_index).name}"
-                    f" ({origin.ring.name.lower()}→{destination.ring.name.lower()})."
-                )
-                if figure.has_ball:
-                    messages.extend(self._update_ball_carrier_progress(figure, origin, destination))
-
-                # Biker-specific obstacle check (E15) vs generic
-                if is_biker and destination.is_obstacle_square():
-                    messages.extend(self._check_biker_obstacle_entry(figure, destination))
-                else:
-                    # F21-F24: obstacle skill check on entering square
-                    messages.extend(self._check_obstacle_entry(figure, destination))
-
-                # F11: hand-off opportunity when ball carrier reaches a teammate,
-                # or when a teammate skater reaches a coned/fallen catcher carrier
-                if figure.has_ball:
-                    messages.extend(self._check_handoff_opportunity(figure))
-                elif (
-                    getattr(figure, 'is_skater', False)
-                    and self.ball.carrier is not None
-                    and getattr(self.ball.carrier, 'team', None) == getattr(figure, 'team', None)
-                    and (getattr(self.ball.carrier, 'has_moved', False) or getattr(self.ball.carrier, 'is_fallen', False))
-                ):
-                    messages.extend(self._check_handoff_opportunity(self.ball.carrier))
-                # H3: track endurance
-                self._advance_endurance(figure)
-
-                # E12: move towed skaters with biker
-                if is_biker:
-                    messages.extend(self._move_towed_skaters(figure, destination))
-                    # E11: post-move tow grabs
-                    messages.extend(self._process_post_move_tow_grabs(figure, destination))
-
-        messages.extend(self._enforce_ball_carrier_movement(initial_carrier, initial_sector))
-        # A11: Goal tending — check if defense set up a screen but shooter didn't attempt
+        cursor = self._interactive_cursor or {}
+        self._interactive_cursor = None
+        messages.extend(
+            self._enforce_ball_carrier_movement(
+                cursor.get("initial_carrier"),
+                cursor.get("initial_sector"),
+            )
+        )
         messages.extend(self._check_goal_tending())
-        # B5: Max 2 stopped figures per team (excluding legal activated-goal screen)
         messages.extend(self._enforce_stopped_figures_limit())
-        # H1: Optional stretcher bearers clear incapacitated figures
         if self.stretcher_bearers_enabled:
             messages.extend(self._run_stretcher_bearers())
-        # F25: Optional random obstacle placement
         messages.extend(self._maybe_add_random_obstacle())
         self._record_messages(messages)
         return PhaseResult(Phase.MOVEMENT, messages)
+
+    def _apply_figure_move(
+        self,
+        figure: Any,
+        current_square: Square,
+        destination: Square,
+    ) -> List[str]:
+        messages: List[str] = []
+        is_biker = getattr(figure, 'is_biker', False)
+        if not self._is_legal_movement_destination(figure, current_square, destination):
+            messages.extend(self._handle_illegal_movement(figure, current_square, destination))
+            return messages
+        if self._is_biker_goal_restricted_square(figure, destination):
+            event = self.penalties.check_infraction(
+                figure,
+                "biker_near_goal",
+                ball_sector=self.ball.sector_index,
+            )
+            if event.detected:
+                messages.append(self._enforce_penalty(event))
+            else:
+                messages.append(event.message)
+            return messages
+
+        origin = current_square
+        if origin.ring is not None:
+            figure.moved_from_ring = origin.ring
+
+        if self.board.move_figure(figure, destination):
+            figure.has_moved = True
+            if getattr(figure, 'must_chase_lap', False) and destination.sector_index != origin.sector_index:
+                figure.must_chase_lap = False
+            carried = getattr(figure, 'is_carrying', None)
+            if carried is not None:
+                if self.board.move_figure(carried, destination):
+                    messages.append(f"{figure.name} carries {carried.name} to {destination}.")
+                access_sector = 0 if figure.team == TeamSide.HOME else 6
+                if destination.sector_index == access_sector and destination.ring in (Ring.FLOOR, Ring.LOWER):
+                    carried.is_on_field = False
+                    carried.is_being_carried = False
+                    carried.carried_by = None
+                    figure.is_carrying = None
+                    self._remove_from_board(carried)
+                    messages.append(f"{carried.name} handed off to infield medics.")
+            messages.append(
+                f"{figure.name} moves {self.board.get_sector(origin.sector_index).name}"
+                f"→{self.board.get_sector(destination.sector_index).name}"
+                f" ({origin.ring.name.lower()}→{destination.ring.name.lower()})."
+            )
+            if figure.has_ball:
+                messages.extend(self._update_ball_carrier_progress(figure, origin, destination))
+
+            if is_biker and destination.is_obstacle_square():
+                messages.extend(self._check_biker_obstacle_entry(figure, destination))
+            else:
+                messages.extend(self._check_obstacle_entry(figure, destination))
+
+            if figure.has_ball:
+                messages.extend(self._check_handoff_opportunity(figure))
+            elif (
+                getattr(figure, 'is_skater', False)
+                and self.ball.carrier is not None
+                and getattr(self.ball.carrier, 'team', None) == getattr(figure, 'team', None)
+                and (getattr(self.ball.carrier, 'has_moved', False) or getattr(self.ball.carrier, 'is_fallen', False))
+            ):
+                messages.extend(self._check_handoff_opportunity(self.ball.carrier))
+            self._advance_endurance(figure)
+
+            if is_biker:
+                messages.extend(self._move_towed_skaters(figure, destination))
+                messages.extend(self._process_post_move_tow_grabs(figure, destination))
+        return messages
+
+    def submit_decision(self, choice: Dict[str, Any]) -> PhaseResult:
+        """Submit a non-blocking player decision for ``self.pending_decision`` (v0.4+)."""
+        pending = self.pending_decision
+        if pending is None:
+            return PhaseResult(self.current_phase or Phase.MOVEMENT, ["No pending decision."])
+
+        self._push_undo_snapshot()
+        ev_start = len(self.events)
+        dtype = pending["type"]
+
+        if dtype == "movement":
+            fig_name = pending["figure"]
+            figure = next((f for f in self.all_figures() if f.name == fig_name), None)
+            self.pending_decision = None
+            step_msgs: List[str] = []
+            if figure is not None:
+                cur_sq = self.board.find_square_of_figure(figure)
+                if choice.get("skip") or cur_sq is None:
+                    figure.has_moved = True
+                    step_msgs.append(f"{figure.name} holds position.")
+                else:
+                    options = self._movement_options_with_costs(figure, cur_sq)
+                    dest: Optional[Square] = None
+                    if "option_index" in choice:
+                        idx = int(choice["option_index"])
+                        if 0 <= idx < len(options):
+                            dest = options[idx][0]
+                    elif all(k in choice for k in ("sector", "ring", "position")):
+                        ring_val = choice["ring"]
+                        ring_enum = Ring[ring_val.upper()] if isinstance(ring_val, str) else Ring(int(ring_val))
+                        for opt_sq, _ in options:
+                            if (
+                                opt_sq.sector_index == int(choice["sector"])
+                                and opt_sq.ring == ring_enum
+                                and opt_sq.position == int(choice["position"])
+                            ):
+                                dest = opt_sq
+                                break
+                    if dest is None:
+                        figure.has_moved = True
+                        step_msgs.append(f"{figure.name} holds position.")
+                    else:
+                        step_msgs.extend(self._apply_figure_move(figure, cur_sq, dest))
+            result = self._continue_movement_phase(step_msgs)
+            result.events = list(self.events[ev_start:])
+            self.last_phase_result = result
+            return result
+
+        if dtype == "scoring":
+            shoot = bool(choice.get("shoot", choice.get("action") == "shoot"))
+            self._interactive_shot_choice = shoot
+            self.pending_decision = None
+            result = self.execute_scoring_phase()
+            self._interactive_shot_choice = None
+            result.events = list(self.events[ev_start:])
+            self.last_phase_result = result
+            return result
+
+        self.pending_decision = None
+        return PhaseResult(self.current_phase or Phase.MOVEMENT, [])
 
     def execute_combat_phase(self) -> PhaseResult:
         messages: List[str] = []
@@ -630,6 +832,7 @@ class Game:
                                 if not getattr(participant, 'is_biker', False):
                                     participant.endurance_used += 1
                                     participant.update_fatigue()
+                        self._bump_stat(f"swoops_{figure.team.value}")
                         swooped_squares.add(id(target_sq))  # G40: one swoop per square per turn
                         messages.extend(outcome.messages)
                         messages.extend(self._apply_outcome_injuries(outcome))
@@ -682,6 +885,10 @@ class Game:
                     attackers, defenders = visitor_figures, home_figures
 
                 outcome = resolve_brawl(attackers, defenders, board=self.board)
+                if outcome.winner_side == 'attacker':
+                    self._bump_stat(f"brawls_won_{attackers[0].team.value}")
+                elif outcome.winner_side == 'defender':
+                    self._bump_stat(f"brawls_won_{defenders[0].team.value}")
                 for figure in attackers + defenders:
                     figure.has_fought = True
                     # H3: each combat subtracts 1 min from endurance
@@ -763,18 +970,43 @@ class Game:
                 standing_opponents=standing_opponents,
                 distance=distance,
             )
+            # Non-blocking interactive pause for human shot decision (v0.4+)
+            if (
+                self.interactive_mode
+                and self.is_human_side(getattr(figure, 'team', None))
+                and self._interactive_shot_choice is None
+            ):
+                self._decision_seq += 1
+                self.pending_decision = {
+                    "id": self._decision_seq,
+                    "type": "scoring",
+                    "team": figure.team.value,
+                    "figure": figure.name,
+                    "distance": distance,
+                    "standing_opponents": standing_opponents,
+                    "modifiers": modifiers,
+                    "target": figure.skill + sum(v for _, v in modifiers),
+                    "options": [{"action": "shoot"}, {"action": "hold"}],
+                }
+                self._record_messages(messages)
+                return PhaseResult(Phase.SCORING, messages)
+
             # Human scoring callback or AI controller shot selection
-            if self.human_scoring_callback is not None and self.is_human_side(getattr(figure, 'team', None)):
+            if self._interactive_shot_choice is not None:
+                should_shoot = self._interactive_shot_choice
+            elif self.human_scoring_callback is not None and self.is_human_side(getattr(figure, 'team', None)):
                 should_shoot = self.human_scoring_callback(figure, modifiers)
             else:
                 should_shoot = self.controller_for(figure.team).choose_scoring(self, figure, square, modifiers)
             if not should_shoot:
+                figure.has_scored_attempt = True
                 messages.append(
                     f"{figure.name} holds the ball, choosing not to shoot this turn."
                 )
                 continue
 
             figure.has_scored_attempt = True
+            self._bump_stat(f"shots_{figure.team.value}")
             messages.append(
                 f"--- Scoring attempt: {figure.name} ({figure.team.value}) "
                 f"in goal sector (distance: {distance}, defenders blocking: {standing_opponents}) ---"
@@ -1509,6 +1741,18 @@ class Game:
         self.log.append(message)
         if len(self.log) > MAX_LOG_ENTRIES:
             self.log = self.log[-MAX_LOG_ENTRIES:]
+        ev = classify_message_event(message, self.turn_number, self.current_period, self.current_phase)
+        if ev is not None:
+            self.events.append(ev)
+            if len(self.events) > MAX_LOG_ENTRIES:
+                self.events = self.events[-MAX_LOG_ENTRIES:]
+            if ev.type == "ball_activated" and self.ball.activation_team is not None:
+                self._bump_stat(f"activations_{self.ball.activation_team.value}")
+            elif ev.type == "ball_stolen" and self.ball.fielding_team is not None:
+                self._bump_stat(f"steals_{self.ball.fielding_team.value}")
+            elif ev.type == "assault":
+                # Tracked in _resolve_assaults_phase as well
+                pass
 
     @staticmethod
     def _sector_gap(first: int, second: int) -> int:
@@ -2573,6 +2817,7 @@ class Game:
                         continue
 
                     assaulted_targets.add(id(target_sq))
+                    self._bump_stat(f"assaults_{atk_side.value}")
                     outcome = resolve_assault(attackers, defenders, board=self.board)
                     for participant in attackers[:4] + defenders[:4]:
                         participant.has_fought = True

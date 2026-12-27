@@ -17,7 +17,7 @@ SEEDS = (1, 2, 3, 4)
 
 def _play_full_match(seed):
     """Play a seeded match, checking invariants after every turn."""
-    game = Game("Wombats", "Dropbears", seed=seed)
+    game = Game("Wombats", "Dropbears", seed=seed, undo_enabled=False)
     log, violations, speed_by_quarter = [], [], {0: [], 1: [], 2: [], 3: []}
     turns = 0
     while not game.game_over and turns < 200:
