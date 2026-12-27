@@ -203,27 +203,34 @@ If this prints a path, Godot will find it automatically.
 
 The game starts automatically with a **Computer vs Computer** match. You control the pace of play with keyboard shortcuts.
 
-### Keyboard Controls
+### Keyboard & Mouse Controls
 
-| Key | Action |
+| Input | Action |
 |---|---|
+| **Left Click (3D Track)** | Select & inspect any figure, or choose a highlighted destination square during Human play |
 | **Space** | Advance one phase (Clock → Ball → Initiative → Movement → Combat → Scoring) |
-| **T** | Play a full turn (runs all 6 phases at once) |
-| **A** | Toggle auto-play mode (advances phases automatically every ~0.6 seconds) |
-| **1** | Switch to overhead camera (bird's-eye view of the whole track) |
-| **2** | Switch to trackside camera (orbits the arena, follows the ball) |
-| **3** | Switch to goal-cam (view from behind the home goal) |
+| **T** | Play a full turn (pauses automatically when a Human decision is needed) |
+| **A** | Toggle auto-play mode (advances phases automatically every ~0.55 seconds) |
+| **Esc** | Hold current position during a pending Human movement prompt |
+| **Ctrl + Z / Ctrl + Y** | Undo / Redo last phase or decision |
+| **Ctrl + S / Ctrl + O** | Quick-save / Quick-load match state (`~/.roozerball/quicksave.json`) |
+| **1** | Overhead camera (bird's-eye view of the whole track) |
+| **2** | Trackside camera (orbits the arena, follows the ball) |
+| **3** | Goal-cam (view from behind the home goal) |
+| **4 / 5** | Follow Ball / Follow Ball-Carrier camera |
+| **RMB / MMB drag** | Orbit / tilt camera |
 
 ### The HUD
 
-The on-screen HUD provides all game information:
+The resolution-independent HUD provides live game state and interactive match controls:
 
 | Element | Location | Shows |
 |---|---|---|
-| **Scoreboard** | Top centre | Home and Visitor team names and scores |
-| **Phase indicator** | Top right | Current turn number and phase name |
-| **Scrolling game log** | Bottom panel | Narrative of events this turn (tackles, goals, injuries, etc.) |
-| **Penalty box display** | Side panel | Which figures are currently penalised and for how long |
+| **Phase & Action Toolbar** | Top left | Current turn/phase plus buttons for Next Phase, Play Turn, Auto, Undo, Save/Load, Mode (`Watch CvC` / `Play HvC` / `Hot-Seat 2P`), AI Difficulty (`Easy` / `Normal` / `Hard`), and New Match |
+| **Scoreboard** | Top centre | Home and Visitor team names, scores, period, clock, and ball state |
+| **Decision Banner** | Below scoreboard | Active prompt during Human turns (highlighted 3D move squares, `Hold Position`, `Shoot!`, `Hold Ball`) |
+| **Scrolling game log** | Bottom left | Colour-coded narrative of events (cannon blasts, brawls, swoops, assaults, goals, penalties) |
+| **Inspector & Penalty Box** | Top right | Stats & endurance of the clicked figure, plus penalised figures with remaining penalty minutes |
 
 ### What you will see
 
@@ -241,12 +248,14 @@ Press **A** to toggle auto-play. Phases advance every 0.6 seconds without any in
 
 ---
 
-## Step 9 — Starting a New Match
+## Step 9 — Starting a New Match or Playing Interactively
 
-The current implementation starts a new Computer vs Computer match automatically on launch. To restart:
+Use the top-left HUD toolbar inside the running window:
 
-1. Press **F5** to stop the running game (or close the game window).
-2. Press **F5** again to start a fresh match.
+1. Click **Mode** to cycle between **Watch (CvC)**, **Play (HvC)**, and **Hot-Seat (2P)**.
+2. Click **AI** to cycle opponent strength (**Easy**, **Normal**, **Hard**).
+3. Click **New Match** to start immediately without restarting Godot.
+4. In **Play (HvC)** or **Hot-Seat (2P)**, press **Play Turn** (`T`): when one of your figures is up to move, glowing cyan/gold rings appear on all legal 3D track squares — click any highlighted ring to move there (or click **Hold Position** / press `Esc`). When your skater reaches the goal with an activated ball, choose **Shoot!** or **Hold Ball**.
 
 ---
 
@@ -274,26 +283,24 @@ Roozerball/
     └── engine/                 ← Full Roozerball rules engine (Python)
 ```
 
-### How the bridge works
+### How the bridge works (v0.5+ stdio JSON-lines)
 
 ```
 Godot editor (F5)
     └─► Godot runtime loads main.tscn
-            └─► game_bridge.gd (autoload) starts Python subprocess
-                    └─► roozerball/godot_bridge.py starts
-                            └─► writes initial game state to a temp JSON file
-                ◄── Godot reads that file, renders the arena
-                                    ┌─────────────────────────┐
-    User presses Space ────────────►│ Godot writes cmd JSON   │
-                                    │ Python reads it         │
-                                    │ Engine runs one phase   │
-                                    │ Python writes state JSON│
-                                    │ Godot reads state JSON  │
-                                    │ Arena/HUD update        │
-                                    └─────────────────────────┘
+            └─► game_bridge.gd auto-discovers Python (.venv -> VIRTUAL_ENV -> CONDA_PREFIX -> py -> python3)
+                    └─► spawns `roozerball/godot_bridge.py --stdio` via OS.execute_with_pipe()
+                            └─► writes initial JSON state line to stdout
+                ◄── Godot reads stdout pipe, renders the batched 3D arena
+                                    ┌──────────────────────────────────┐
+    User clicks / presses Space ───►│ Godot sends JSON line + _req_id  │
+                                    │ Python executes phase / decision │
+                                    │ Python flushes state JSON line   │
+                                    │ Arena & HUD update immediately   │
+                                    └──────────────────────────────────┘
 ```
 
-No network sockets are used. Communication is entirely through two temporary JSON files in the OS user-data directory.
+No network sockets or temp files are needed in default stdio mode, and closing Godot closes stdin so the Python process exits automatically with zero orphans.
 
 ---
 

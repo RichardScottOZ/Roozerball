@@ -165,14 +165,14 @@ Each version is a shippable increment. Version numbers continue from `pyproject.
 
 ---
 
-## 5. Suggested order of the first PRs on this branch
+## 5. Roadmap execution status on `opus/review`
 
-1. ✅ `Game(seed)` and the simulation/invariant test, which captures today's broken metrics as failing tests.
-2. ✅ Endurance and return-to-play fixes (biggest single impact on how a match feels).
-3. ✅ Alternate the attacker side, enforce the F1 activation check, and handle the missed-shot bounce.
-4. ✅ Swoop targeting across squares, square-level ball movement, incline bonus in movement, and rating-aware star/sub rotation.
-5. Packaging, ruff and CI.
-6. Bridge: stdio IPC and Python discovery.
+1. ✅ `v0.2.0` — Complete rules & engine correctness (seeded RNG, simulation invariants, fatigue/subs/return-to-play, square ball physics, F1 activation & bounces, cross-ring swoops, C10/C11 incline Dijkstra, man-to-man drift & combat, assaults on controlled squares, Breakaway shunts, combat ball retention/steals, packs, biker speed choice & damaged bike removal, cannon-track wrecks, carrying/stretcher bearers, B5/B11/H2 penalties, cumulative shaken+injured, H4 2-minute turns).
+2. ✅ `v0.3.0` — Modular `Controller` / `AIController` (`easy`/`normal`/`hard` × `balanced`/`aggressive`/`defensive`), `roozerball.sim` headless balance CLI (`Hard` beats `Easy` 19–1–0 in a 20-match seeded series), and O(1) figure-to-square lookup.
+3. ✅ `v0.4.0` — Deterministic JSON save/load (`to_dict`/`from_dict`, `save_json`/`load_json`), undo/redo stack, structured `GameEvent` stream, `match_stats()`, and non-blocking `pending_decision` / `submit_decision` state machine.
+4. ✅ `v0.5.0` — Godot↔Python stdio JSON-lines bridge (`--stdio` via `OS.execute_with_pipe()`, `.venv`-first discovery, request IDs, automatic EOF exit), batched MultiMesh 3D arena (~580 draw calls → 4), continuous banked surface heights, tangential goal crossbars, analytic 3D ray picking, and anchored interactive HUD (`CvC` / `HvC` / `Hot-Seat`).
+5. ✅ `v0.6.0` — Consolidated Pygame GUI with `Low`/`Medium`/`High` quality presets, fixed pan & single-step mousewheel zoom, cached movement options, 2-Player Hot-Seat, Save/Load/Undo hotkeys, `pygbag` WebAssembly `mainloop_async()` (`main.py`), `pyproject.toml` extras/scripts, and GitHub Actions CI.
+6. ✅ `v0.7.0` — 10-team League & Playoff Season Mode (`roozerball.league` & `roozerball.season_cli` / `py -m roozerball --season` using the 10 Aussie teams from `docs/league_teams.md`), zero-asset 16-bit PCM procedural sound effects (`roozerball.audio`), and updated Godot/review documentation.
 
 ---
 
