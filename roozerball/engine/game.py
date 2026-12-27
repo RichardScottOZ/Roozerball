@@ -65,6 +65,7 @@ from roozerball.engine.constants import (
     MAX_CATCHERS,
     MAX_BIKERS,
 )
+from roozerball.engine.controllers import AIController, Controller
 from roozerball.engine.penalties import PenaltyEvent, PenaltySystem
 from roozerball.engine.scoring import attempt_score, check_scoring_penalties
 from roozerball.engine.team import StretcherBearer, Team
@@ -118,6 +119,9 @@ class Game:
         auto_substitutions: bool = True,
         packs_enabled: bool = False,
         stretcher_bearers_enabled: bool = False,
+        home_controller: Optional[Controller] = None,
+        visitor_controller: Optional[Controller] = None,
+        human_sides: Optional[set[TeamSide]] = None,
     ) -> None:
         # Deterministic replays: seeding happens before teams are generated
         # so the same seed reproduces rosters *and* every dice roll.
@@ -128,6 +132,9 @@ class Game:
         self.auto_substitutions = auto_substitutions
         self.packs_enabled = packs_enabled
         self.stretcher_bearers_enabled = stretcher_bearers_enabled
+        self.home_controller: Controller = home_controller or AIController()
+        self.visitor_controller: Controller = visitor_controller or AIController()
+        self.human_sides: set[TeamSide] = set(human_sides) if human_sides is not None else {TeamSide.HOME}
         self.board = Board()
         self.ball = Ball()
         self.penalties = PenaltySystem()
@@ -171,6 +178,12 @@ class Game:
     @property
     def teams(self) -> List[Team]:
         return [self.home_team, self.visitor_team]
+
+    def controller_for(self, side: TeamSide) -> Controller:
+        return self.home_controller if side == TeamSide.HOME else self.visitor_controller
+
+    def is_human_side(self, side: Optional[TeamSide]) -> bool:
+        return side is not None and side in self.human_sides
 
     def setup_match(self) -> None:
         """Generate teams and place the starting lineups."""
@@ -557,7 +570,7 @@ class Game:
                     # AI doesn't make its own ball carrier dive-tackle and auto-fall
                     is_human_controlled = (
                         self.human_combat_target_callback is not None
-                        and getattr(figure, 'team', None) == TeamSide.HOME
+                        and self.is_human_side(getattr(figure, 'team', None))
                     )
                     if figure.has_ball and not is_human_controlled:
                         continue
@@ -599,7 +612,8 @@ class Game:
                         if is_human_controlled:
                             target = self.human_combat_target_callback(figure, opponents)
                         if target is None:
-                            # AI prioritises swooping the enemy ball carrier, else highest combat
+                            target = self.controller_for(figure.team).choose_combat_target(self, figure, opponents)
+                        if target is None:
                             target = max(
                                 opponents,
                                 key=lambda f: (getattr(f, 'has_ball', False), getattr(f, 'combat', 0)),
@@ -743,20 +757,22 @@ class Game:
 
             standing_opponents = self._count_blocking_defenders(square, figure.team)
 
-            # Human scoring callback — let the player decide whether to shoot
-            if (self.human_scoring_callback is not None
-                    and getattr(figure, 'team', None) == TeamSide.HOME):
-                from roozerball.engine.scoring import calculate_scoring_modifiers
-                modifiers = calculate_scoring_modifiers(
-                    figure,
-                    standing_opponents=standing_opponents,
-                    distance=distance,
+            from roozerball.engine.scoring import calculate_scoring_modifiers
+            modifiers = calculate_scoring_modifiers(
+                figure,
+                standing_opponents=standing_opponents,
+                distance=distance,
+            )
+            # Human scoring callback or AI controller shot selection
+            if self.human_scoring_callback is not None and self.is_human_side(getattr(figure, 'team', None)):
+                should_shoot = self.human_scoring_callback(figure, modifiers)
+            else:
+                should_shoot = self.controller_for(figure.team).choose_scoring(self, figure, square, modifiers)
+            if not should_shoot:
+                messages.append(
+                    f"{figure.name} holds the ball, choosing not to shoot this turn."
                 )
-                if not self.human_scoring_callback(figure, modifiers):
-                    messages.append(
-                        f"{figure.name} holds the ball, choosing not to shoot this turn."
-                    )
-                    continue
+                continue
 
             figure.has_scored_attempt = True
             messages.append(
@@ -843,158 +859,18 @@ class Game:
         return PhaseResult(Phase.SCORING, messages)
 
     def choose_movement_destination(self, figure: Any, current_square: Square) -> Optional[Square]:
-        """Choose a destination for *figure*.
-
-        When ``human_movement_callback`` is set and *figure* belongs to
-        the home team (the human side in HvC), the callback is invoked
-        so the player can pick.  Otherwise the built-in AI heuristic is
-        used.
-        """
+        """Choose a destination for *figure* via human callback or team Controller."""
         options = self._movement_options_with_costs(figure, current_square)
         if not options:
             return None
 
-        # Try human callback for home-side figures
-        if self.human_movement_callback is not None and getattr(figure, 'team', None) == TeamSide.HOME:
+        side = getattr(figure, 'team', TeamSide.HOME)
+        if self.human_movement_callback is not None and self.is_human_side(side):
             result = self.human_movement_callback(figure, current_square, options)
             if result is not None:
                 return result
 
-        reachable = [square for square, _ in options]
-        if not reachable:
-            return None
-
-        # A11: Defender flagged for goal-tending must chase out of goal sector
-        if getattr(figure, 'must_chase_lap', False):
-            chase_opts = [sq for sq in reachable if sq.sector_index != current_square.sector_index]
-            if chase_opts:
-                return max(
-                    chase_opts,
-                    key=lambda sq: self.board.sector_distance(current_square.sector_index, sq.sector_index),
-                )
-
-        if figure.has_ball:
-            goal_sector = self.goal_sector_for_team(figure.team)
-            # Rule A7: Catchers cannot score — advance into a new sector and
-            # meet a teammate skater in base-to-base contact to hand off!
-            if getattr(figure, 'is_catcher', False):
-                skater_squares = [
-                    sq for sq in (
-                        self.board.find_square_of_figure(f)
-                        for f in self.team_for_side(figure.team).figures_on_field()
-                        if f.is_skater and f.is_standing
-                    )
-                    if sq is not None
-                ]
-                moving_opts = [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
-                return max(
-                    moving_opts,
-                    key=lambda square: (
-                        any(self.board.are_in_base_to_base_contact(square, tsq) for tsq in skater_squares),
-                        self.board.sector_distance(current_square.sector_index, square.sector_index),
-                        square.ring == Ring.MIDDLE,
-                    ),
-                )
-
-            # Rule A8/F1: Skater with UNACTIVATED ball must keep advancing
-            # sectors to complete the activation lap before stopping at goal!
-            def _activates_on(sq: Square) -> bool:
-                if self.ball.is_activated and self.ball.activation_team == figure.team:
-                    return True
-                steps = self.board.sector_distance(current_square.sector_index, sq.sector_index)
-                return (self.ball.carried_sector_progress + steps) >= 12
-
-            if not any(_activates_on(sq) for sq in reachable):
-                moving_opts = [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
-                return max(
-                    moving_opts,
-                    key=lambda square: (
-                        self.board.sector_distance(current_square.sector_index, square.sector_index),
-                        square.ring in (Ring.LOWER, Ring.MIDDLE),
-                    ),
-                )
-
-            # Ball is (or becomes) activated! Head for a legal scoring square.
-            # Rule B2: don't stay a 3rd stationary turn in the goal sector.
-            must_leave_goal = (
-                current_square.sector_index == goal_sector
-                and self.ball.stationary_goal_turns >= 2
-            )
-            candidates = (
-                [sq for sq in reachable if sq.sector_index != current_square.sector_index] or reachable
-                if must_leave_goal else reachable
-            )
-            return max(
-                candidates,
-                key=lambda square: (
-                    _activates_on(square) and self._scoring_distance(square, figure.team) == 0,
-                    _activates_on(square) and self._scoring_distance(square, figure.team) is not None,
-                    _activates_on(square),
-                    -self.board.sector_distance(square.sector_index, goal_sector),
-                    square.ring == Ring.UPPER,
-                ),
-            )
-
-        if self.ball.carrier is None and self.ball.state in (BallState.IN_CANNON, BallState.ON_TRACK) and figure.can_field_ball:
-            target_ring = Ring.UPPER if self.ball.ring == Ring.CANNON else self.ball.ring
-            # Aim slightly clockwise ahead of the ball's clockwise travel
-            lead_sectors = min(4, max(1, self.ball.speed // 4))
-            intercept_sector = (self.ball.sector_index - lead_sectors) % 12
-            return min(
-                reachable,
-                key=lambda square: (
-                    abs(square.ring.value - target_ring.value),
-                    self._sector_gap(square.sector_index, intercept_sector),
-                ),
-            )
-
-        # Teammate skater helps a catcher ball carrier by moving to receive a hand-off
-        carrier = self.ball.carrier
-        if (
-            carrier is not None
-            and getattr(carrier, 'team', None) == figure.team
-            and getattr(carrier, 'is_catcher', False)
-            and getattr(figure, 'is_skater', False)
-        ):
-            carrier_sq = self.board.find_square_of_figure(carrier)
-            if carrier_sq is not None:
-                return max(
-                    reachable,
-                    key=lambda square: (
-                        self.board.are_in_base_to_base_contact(square, carrier_sq),
-                        -self._sector_gap(square.sector_index, self.board.next_sector(carrier_sq.sector_index)),
-                    ),
-                )
-
-        # Defense / swoop setup: if moving down a ring can land one ring above an
-        # opposing figure (especially the enemy ball carrier), take the swoop!
-        if not getattr(figure, 'is_biker', False) and current_square.ring.value >= Ring.MIDDLE.value:
-            def _swoop_score(sq: Square) -> int:
-                if sq.ring.value >= current_square.ring.value or sq.ring.value <= Ring.FLOOR.value:
-                    return 0
-                lower_ring = Ring(sq.ring.value - 1)
-                best = 0
-                for tsq in self.board.get_sector(sq.sector_index).squares_in_ring(lower_ring):
-                    if not self.board.are_in_base_to_base_contact(sq, tsq):
-                        continue
-                    for opp in tsq.figures_in_square():
-                        if opp.team != figure.team and opp.is_standing and not opp.is_biker:
-                            best = max(best, 2 if opp.has_ball else 1)
-                return best
-
-            best_swoop_sq = max(reachable, key=lambda sq: (_swoop_score(sq), self.board.sector_distance(current_square.sector_index, sq.sector_index)))
-            if _swoop_score(best_swoop_sq) > 0:
-                return best_swoop_sq
-
-        goal_sector = self.goal_sector_for_team(figure.team)
-        return max(
-            reachable,
-            key=lambda square: (
-                self.board.sector_distance(current_square.sector_index, square.sector_index),
-                square.ring in (Ring.MIDDLE, Ring.UPPER),
-                -self.board.sector_distance(square.sector_index, goal_sector),
-            ),
-        )
+        return self.controller_for(side).choose_movement(self, figure, current_square, options)
 
     def movement_options(self, figure: Any) -> List[Square]:
         return [square for square, _ in self.movement_options_with_costs(figure)]
@@ -2259,10 +2135,12 @@ class Game:
         if not candidates:
             return messages
 
-        # Human callback for tow bar selection
+        # Human callback or AI controller for tow bar selection
         chosen = None
-        if self.human_tow_bar_callback is not None and team == TeamSide.HOME:
+        if self.human_tow_bar_callback is not None and self.is_human_side(team):
             chosen = self.human_tow_bar_callback(biker, candidates)
+        elif team is not None:
+            chosen = self.controller_for(team).choose_tow_bar(self, biker, candidates)
 
         attach_list = chosen if chosen is not None else candidates
         for fig in attach_list:
@@ -2274,12 +2152,19 @@ class Game:
         return messages
 
     def _move_towed_skaters(self, biker: Any, destination: Square) -> List[str]:
-        """E12: Move towed skaters with the biker."""
+        """E12: Move towed skaters with the biker (advancing carried ball progress!)."""
         messages: List[str] = []
         for skater in list(getattr(biker, 'towing', [])):
+            origin = self.board.find_square_of_figure(skater)
             if self.board.move_figure(skater, destination):
                 skater.has_moved = True
                 messages.append(f"{skater.name} towed to {destination}.")
+                if skater.has_ball and origin is not None:
+                    messages.extend(self._update_ball_carrier_progress(skater, origin, destination))
+                    # Detach towed carrier once ball is activated near goal so they can shoot!
+                    goal_sec = self.goal_sector_for_team(skater.team)
+                    if self.ball.is_activated and self._sector_gap(destination.sector_index, goal_sec) <= 2:
+                        messages.extend(self._detach_tow_bar(skater))
             else:
                 messages.extend(self._detach_tow_bar(skater))
                 messages.append(f"{skater.name} detached — no space at destination.")
@@ -2789,9 +2674,11 @@ class Game:
         standing_losers = [f for f in losers if f.is_standing and f.is_on_field]
 
         if outcome.brawl_result == CombatResult.MARGINAL and standing_winners and standing_losers:
-            escalate = False
-            if self.human_escalate_callback is not None and standing_winners[0].team == TeamSide.HOME:
+            w_side = standing_winners[0].team
+            if self.human_escalate_callback is not None and self.is_human_side(w_side):
                 escalate = bool(self.human_escalate_callback(standing_winners[0], standing_losers[0]))
+            else:
+                escalate = self.controller_for(w_side).choose_escalate(self, standing_winners[0], standing_losers[0])
             if escalate:
                 for w, l in zip(standing_winners, standing_losers):
                     w.start_man_to_man(l)

@@ -358,7 +358,16 @@ class Board:
         return figures
 
     def find_square_of_figure(self, figure: Any) -> Optional[Square]:
-        """Locate the square currently holding a figure."""
+        """Locate the square currently holding a figure (O(1) fast path via position fields)."""
+        si = getattr(figure, "sector_index", None)
+        ring = getattr(figure, "ring", None)
+        pos = getattr(figure, "square_position", None)
+        if si is not None and ring is not None and pos is not None:
+            squares = self.sectors[si].rings.get(ring)
+            if squares and 0 <= pos < len(squares):
+                sq = squares[pos]
+                if any(slot.figure is figure for slot in sq.slots):
+                    return sq
         for sector in self.sectors:
             for square in sector.all_squares():
                 if any(slot.figure is figure for slot in square.slots):
