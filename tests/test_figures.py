@@ -44,6 +44,13 @@ class TestFigureStatProperties(unittest.TestCase):
         f.injuries.append('injured_left_leg')
         self.assertEqual(f.toughness, 5)  # -2
 
+    def test_shaken_and_injured_penalties_accumulate(self):
+        """Rule D11-D12: Shaken (-1) and injured (-2) stack cumulatively (-3 total)."""
+        f = _fig(base_skill=8)
+        f.status = FigureStatus.SHAKEN
+        f.injuries.append('injured_left_leg')
+        self.assertEqual(f.skill, 5)
+
     def test_stat_mod_adds(self):
         f = _fig(base_speed=5, speed_mod=2)
         self.assertEqual(f.speed, 7)

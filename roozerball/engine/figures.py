@@ -54,6 +54,7 @@ class Figure:
     injuries: List[str] = field(default_factory=list)
     penalty_count: int = 0
     clockwise_offenses: int = 0
+    is_ejected: bool = False                 # H2: ejected after max penalties
 
     # Man-to-man (G21-G26)
     man_to_man_partner: Optional[Any] = field(default=None, repr=False)
@@ -91,6 +92,8 @@ class Figure:
 
     # Goal tending (A11)
     goal_screen_lap: Optional[int] = None   # lap count when screen was set up
+    must_chase_lap: bool = False            # A11: forced to leave goal sector next turn
+    assaulted_controlled_square_this_turn: bool = False  # B2: assault keeps ball in motion
 
     # Position
     sector_index: Optional[int] = None
@@ -101,17 +104,18 @@ class Figure:
     def __post_init__(self) -> None:
         self.endurance_remaining = self.base_toughness + 3  # H3
 
-    # -- Effective stats with status penalties --
+    # -- Effective stats with cumulative status penalties (Rules D11-D12) --
     def _status_penalty(self) -> int:
+        penalty = 0
         if self.status == FigureStatus.BADLY_SHAKEN:
-            return -2
-        if self.status in (FigureStatus.SHAKEN,):
-            return -1
+            penalty -= 2
+        elif self.status == FigureStatus.SHAKEN:
+            penalty -= 1
         if 'broken_arm' in self.injuries:
-            return -4
-        if any(i.startswith('injured') for i in self.injuries):
-            return -2
-        return 0
+            penalty -= 4
+        elif any(i.startswith('injured') for i in self.injuries):
+            penalty -= 2
+        return penalty
 
     def _total_penalty(self) -> int:
         return self._status_penalty() - self.fatigue_penalty
@@ -156,11 +160,7 @@ class Figure:
         limit = self.max_endurance
         over = self.endurance_used - limit
         self.fatigue_penalty = 0 if over <= 0 else 1 + (over - 1) // limit
-
-    @property
-    def overall_rating(self) -> int:
-        """Bikers all share 2/12 speed; rank by skill, combat, and toughness."""
-        return self.base_skill + self.base_combat + self.base_toughness
+        self.endurance_remaining = max(0, limit - self.endurance_used)
 
     @property
     def needs_rest(self) -> bool:
@@ -171,6 +171,7 @@ class Figure:
         """Clear endurance after an H3 rest off the track."""
         self.endurance_used = 0
         self.fatigue_penalty = 0
+        self.endurance_remaining = self.max_endurance
 
     # -- Type checks --
     @property
@@ -208,7 +209,11 @@ class Figure:
 
     @property
     def is_out_of_play(self) -> bool:
-        return self.status in (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD) or not self.is_on_field
+        return (
+            self.is_ejected
+            or self.status in (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD)
+            or not self.is_on_field
+        )
 
     # -- Capability checks --
     @property
@@ -248,6 +253,7 @@ class Figure:
         self.swooped_this_turn = False
         self.moved_from_ring = None
         self.entered_field_this_turn = False
+        self.assaulted_controlled_square_this_turn = False
 
     def advance_timers(self) -> None:
         """Reduce penalty/shaken/rest timers by 1 (Rule T1)."""
@@ -309,6 +315,7 @@ class Biker(Figure):
     entered_field_this_turn: bool = False   # E6: entering field or standstill
     is_dismounted: bool = False             # E23: dismounted biker still counts as biker
     failed_stand_turns: int = 0             # E18: track failed bike-start attempts
+    chosen_speed: Optional[int] = None      # E6-E7: chosen speed (2..12) this turn
 
     def __post_init__(self) -> None:
         self.figure_type = FigureType.BIKER
@@ -319,19 +326,26 @@ class Biker(Figure):
         """Clear per-turn flags; transition feet_down → entered_field_this_turn."""
         was_feet_down = self.feet_down
         super().reset_turn()
+        self.chosen_speed = None
         if was_feet_down:
             self.entered_field_this_turn = True
 
     @property
-    def speed(self) -> int:
+    def max_available_speed(self) -> int:
         if self.feet_down or self.cycle_destroyed:
             return 4 if self.is_dismounted else (3 if not self.cycle_badly_damaged else 2)
         base = self.max_bike_speed + self.speed_mod + self._total_penalty()
         tow_penalty = len(self.towing)
-        # E6: entering field / starting from standstill: max move is 2
         if self.entered_field_this_turn:
             return BIKE_MIN_SPEED
         return max(BIKE_MIN_SPEED, min(BIKE_MAX_SPEED, base - tow_penalty))
+
+    @property
+    def speed(self) -> int:
+        cap = self.max_available_speed
+        if self.chosen_speed is not None and not (self.feet_down or self.cycle_destroyed or self.entered_field_this_turn):
+            return max(BIKE_MIN_SPEED, min(cap, self.chosen_speed))
+        return cap
 
     @property
     def overall_rating(self) -> int:

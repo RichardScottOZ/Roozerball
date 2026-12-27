@@ -81,12 +81,15 @@ class Square:
                 if getattr(f, 'team', None) == team_side]
 
     def _upright_slots(self, team_side: Optional[TeamSide] = None) -> int:
-        """Slots held by upright figures (C6 control is by share of the square,
-        so a bike counts for the 2 slots it covers)."""
+        """Slots held by upright figures (C6/F19 control is by share of the square,
+        so a bike counts for the 2 slots it covers; fallen/unconscious/dead excluded)."""
         return sum(
             1 for s in self.slots
             if s.figure is not None
-            and getattr(s.figure, 'status', None) in (FigureStatus.STANDING, FigureStatus.MAN_TO_MAN)
+            and getattr(s.figure, 'is_standing', False)
+            and getattr(s.figure, 'status', None) not in (
+                FigureStatus.UNCONSCIOUS, FigureStatus.DEAD, FigureStatus.OUT_OF_CONTENTION,
+            )
             and (team_side is None or getattr(s.figure, 'team', None) == team_side)
         )
 
@@ -161,6 +164,9 @@ class Square:
         for s in self.slots:
             if s.figure is figure:
                 s.figure = None
+
+    def __str__(self) -> str:
+        return f"{SECTORS[self.sector_index]} {self.ring.name.lower()}[{self.position}]"
 
     def __repr__(self) -> str:
         return f"Square({SECTORS[self.sector_index]},{self.ring.name},{self.position})"
@@ -259,6 +265,17 @@ class Board:
     def sector_distance(self, from_s: int, to_s: int) -> int:
         """Counterclockwise distance."""
         return (to_s - from_s) % 12
+
+    def step_square_forward(self, square: Square, steps: int = 1) -> Square:
+        """Advance *steps* squares counterclockwise along the same ring."""
+        n = SQUARES_PER_RING[square.ring]
+        total = 12 * n
+        idx = (square.sector_index * n + square.position + steps) % total
+        return self.get_square(idx // n, square.ring, idx % n)
+
+    def step_square_backward(self, square: Square, steps: int = 1) -> Square:
+        """Step *steps* squares clockwise (backward) along the same ring."""
+        return self.step_square_forward(square, -steps)
 
     def are_in_base_to_base_contact(self, sq1: Square, sq2: Square) -> bool:
         """Rule F10: At least 1/3 base overlap = in contact.

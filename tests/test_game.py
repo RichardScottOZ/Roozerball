@@ -289,6 +289,91 @@ class GamePhaseTests(unittest.TestCase):
         self.assertTrue(swooper.swooped_this_turn)
         self.assertTrue(swooper.is_fallen)
 
+    def test_man_to_man_drift_and_combat_resolution(self) -> None:
+        """Rules G21-G23: Locked man-to-man pair drifts forward and resolves via resolve_man_to_man."""
+        h = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        v = next(f for f in self.game.visitor_team.active_figures if f.is_skater)
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        self.game.board.place_figure(h, 2, Ring.MIDDLE, 0)
+        self.game.board.place_figure(v, 2, Ring.MIDDLE, 0)
+        h.start_man_to_man(v)
+        v.start_man_to_man(h)
+        self.game.current_initiative_sector = 2
+
+        mv = self.game.execute_movement_phase()
+        self.assertIn("grapple-drift", " ".join(mv.messages))
+        # 3 squares forward on MIDDLE (3 squares/sector) moves sector 2 pos 0 -> sector 3 pos 0
+        self.assertEqual(h.sector_index, 3)
+        self.assertEqual(v.sector_index, 3)
+
+        cb = self.game.execute_combat_phase()
+        self.assertIn("Man-to-man:", " ".join(cb.messages))
+
+    def test_assault_against_enemy_controlled_square(self) -> None:
+        """Rules F20, G27-G35: Blocked carrier assaults an enemy-controlled forward square."""
+        h1, h2 = [f for f in self.game.home_team.active_figures if f.is_skater][:2]
+        v1, v2, v3 = [f for f in self.game.visitor_team.active_figures if f.is_skater][:3]
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        # Place h1 (with ball), h2 at sector 2 MIDDLE pos 2; enemy controls sector 3 MIDDLE pos 0 (3/4 slots > 50%)
+        self.game.board.place_figure(h1, 2, Ring.MIDDLE, 2)
+        self.game.board.place_figure(h2, 2, Ring.MIDDLE, 2)
+        for vf in (v1, v2, v3):
+            self.game.board.place_figure(vf, 3, Ring.MIDDLE, 0)
+        h1.pick_up_ball()
+        self.game.ball.carrier = h1
+        self.game.ball.state = BallState.FIELDED
+        for f in (h1, h2, v1, v2, v3):
+            f.has_moved = True
+        self.game.current_initiative_sector = 2
+
+        with patch("roozerball.engine.combat.dice.roll_2d6", side_effect=[12, 2]):
+            with patch("roozerball.engine.combat.dice.skill_check", return_value=CheckResult(True, 4, 8)):
+                cb = self.game.execute_combat_phase()
+
+        self.assertIn("Assault:", " ".join(cb.messages))
+        self.assertTrue(h1.assaulted_controlled_square_this_turn)
+
+    def test_ejection_permanently_removes_figure(self) -> None:
+        """Rule H2: Figure reaching penalty ejection threshold is permanently ejected."""
+        from roozerball.engine.penalties import PenaltyEvent
+        skater = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        skater.penalty_count = self.game.penalties.ejection_threshold - 1
+        msg = self.game._enforce_penalty(PenaltyEvent(skater, "attack_fallen", 3, True))
+        self.assertIn("EJECTED", msg)
+        self.assertTrue(skater.is_ejected)
+        self.assertNotIn(skater, self.game.home_team.penalty_box)
+        self.assertNotIn(skater, self.game.home_team.active_figures)
+
+    def test_two_minute_time_compression_ticks_clock_and_rounds_penalties(self) -> None:
+        """Rule H4: 2-minute compressed turns tick 2 min/turn and round 3-min penalties to 4."""
+        from roozerball.engine.penalties import PenaltyEvent
+        self.game.set_time_compression(True)
+        skater = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        self.game._enforce_penalty(PenaltyEvent(skater, "attack_fallen", 3, True))
+        self.assertEqual(skater.penalty_time, 4)
+        self.game.execute_clock_phase()  # turn 1 starts period at 20:00, ticks timers by 2
+        self.assertEqual(skater.penalty_time, 2)
+        self.game.execute_clock_phase()  # turn 2 advances clock to 18:00, penalty reaches 0 and returns
+        self.assertEqual(self.game.time_remaining, 18)
+        self.assertTrue(skater.is_on_field)
+
+    def test_cannon_track_ball_hit_knocks_figure_to_upper_track(self) -> None:
+        """Rules F31-F33: Figure thrown onto cannon track is hit by cannonball and knocked to Upper."""
+        skater = next(f for f in self.game.home_team.active_figures if f.is_skater)
+        self.game.board.clear_all_figures()
+        self.game.board.clear_figure_positions(self.game.all_figures(include_benched=True))
+        self.game.board.place_figure(skater, 4, Ring.CANNON, 0)
+        self.game.ball.ring = Ring.CANNON
+        self.game.ball.state = BallState.IN_CANNON
+
+        with patch("roozerball.engine.game.dice.roll_injury_dice", return_value=InjuryResult("shaken", 2, "body", "shaken")):
+            msgs = self.game._resolve_ball_path([{"sector": 4, "ring": Ring.CANNON, "position": 0}])
+
+        self.assertIn("knocked to upper track", " ".join(msgs))
+        self.assertEqual(skater.ring, Ring.UPPER)
+
     def test_movement_options_do_not_offer_clockwise_destinations(self) -> None:
         figure = self.game.home_team.active_figures[0]
         self.game.board.clear_all_figures()
