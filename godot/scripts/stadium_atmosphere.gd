@@ -5,6 +5,8 @@
 class_name StadiumAtmosphere
 extends Node3D
 
+const ArenaBuilderScript = preload("res://scripts/arena_builder.gd")
+
 const NUM_SECTORS := 12
 const SECTOR_NAMES := ["A","B","C","D","E","F","G","H","I","J","K","L"]
 const STAND_INNER_R := 17.2
@@ -91,7 +93,7 @@ func _build_stands_batched() -> void:
 func _build_sector_labels() -> void:
 	for i in range(NUM_SECTORS):
 		var angle := i * (TAU / NUM_SECTORS) + (TAU / 24.0)
-		var r := ArenaBuilder.WALL_RADIUS + 0.5
+		var r: float = ArenaBuilderScript.WALL_RADIUS + 0.5
 		var label := Label3D.new()
 		label.text = SECTOR_NAMES[i]
 		label.font_size = 72

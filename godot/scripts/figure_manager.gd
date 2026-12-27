@@ -41,7 +41,7 @@ var _figures: Dictionary = {}
 var _target_positions: Dictionary = {}
 
 ## Reference to the ArenaBuilder for coordinate conversion.
-var arena: ArenaBuilder = null
+var arena: Node3D = null
 
 
 func _process(delta: float) -> void:
@@ -89,7 +89,7 @@ func update_from_state(board_data: Array, home_team: Dictionary, visitor_team: D
 
 		# Compute world position.
 		if arena != null:
-			var base_pos := arena.get_square_world_pos(
+			var base_pos: Vector3 = arena.get_square_world_pos(
 				info["sector_index"], info["ring"], info["position"]
 			)
 			# Offset within the square so multiple figures don't overlap.

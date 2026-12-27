@@ -30,7 +30,7 @@ var _light: OmniLight3D = null
 var _target_position := Vector3.ZERO
 var _visible_on_track := false
 
-var arena: ArenaBuilder = null
+var arena: Node3D = null
 
 
 func _ready() -> void:
@@ -85,7 +85,8 @@ func update_from_state(ball_data: Dictionary) -> void:
 		var ring_name: String = ball_data.get("ring", "middle")
 		var pos_idx: int = ball_data.get("position", 0)
 		if arena != null:
-			_target_position = arena.get_square_world_pos(sector_idx, ring_name, pos_idx)
+			var sq_pos: Vector3 = arena.get_square_world_pos(sector_idx, ring_name, pos_idx)
+			_target_position = sq_pos
 			_target_position.y += 0.25  # Float above the surface.
 
 		# If carried, follow the carrier (FigureManager handles this;

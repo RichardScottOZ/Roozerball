@@ -12,6 +12,8 @@
 class_name CameraRig
 extends Node3D
 
+const ArenaBuilderScript = preload("res://scripts/arena_builder.gd")
+
 enum Mode { OVERHEAD, TRACKSIDE, GOALCAM, FOLLOW_BALL, FOLLOW_PLAYER }
 
 # ── configuration ────────────────────────────────────────────────────
@@ -145,9 +147,9 @@ func _update_camera_target(delta: float) -> void:
 			var base_angle := 0.0 * (TAU / 12.0) + (TAU / 24.0)
 			var goal_angle := base_angle + _orbit_angle * goalcam_orbit_scale
 			_target_pos = Vector3(
-				cos(goal_angle) * (ArenaBuilder.WALL_RADIUS + goalcam_distance),
+				cos(goal_angle) * (ArenaBuilderScript.WALL_RADIUS + goalcam_distance),
 				goalcam_height + _pitch_offset * 5.0,
-				sin(goal_angle) * (ArenaBuilder.WALL_RADIUS + goalcam_distance)
+				sin(goal_angle) * (ArenaBuilderScript.WALL_RADIUS + goalcam_distance)
 			)
 			_target_look = Vector3.ZERO
 		Mode.FOLLOW_BALL:

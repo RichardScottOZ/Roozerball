@@ -103,10 +103,10 @@ func _run_preflight() -> void:
 		if not candidates.has(cpy):
 			candidates.append(cpy)
 
-	# 4. Conda 'roozerball' environment
+	# 4. Conda 'roozerball' environment (including ~/.conda/envs/roozerball on Windows)
 	var home := OS.get_environment("USERPROFILE" if is_windows else "HOME")
 	if home != "":
-		for base in ["miniconda3", "miniconda", "anaconda3", "anaconda", "mambaforge", "miniforge3"]:
+		for base in [".conda", "miniconda3", "miniconda", "anaconda3", "anaconda", "mambaforge", "miniforge3"]:
 			var env_py := home.path_join(
 				base + ("/envs/roozerball/python.exe" if is_windows else "/envs/roozerball/bin/python3")
 			)
@@ -236,12 +236,22 @@ func _process(_delta: float) -> void:
 func _poll_stdio() -> void:
 	if _stdio == null:
 		return
-	# Read available non-blocking chunks from stdout pipe
+	# Read available non-blocking chunks from stdout pipe (check get_length() first on Windows!)
 	for _chunk_idx in range(16):
-		var bytes := _stdio.get_buffer(16384)
+		var avail := _stdio.get_length()
+		if avail <= 0:
+			break
+		var bytes := _stdio.get_buffer(mini(avail, 65536))
 		if bytes.size() == 0:
 			break
-		_rx_buffer += bytes.get_string_from_utf8()
+		if bytes.has(0):
+			var clean := PackedByteArray()
+			for b in bytes:
+				if b != 0:
+					clean.append(b)
+			bytes = clean
+		if bytes.size() > 0:
+			_rx_buffer += bytes.get_string_from_utf8()
 
 	while true:
 		var nl := _rx_buffer.find("\n")

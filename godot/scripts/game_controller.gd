@@ -1,12 +1,19 @@
 ## GameController — Main 3D scene controller with interactive 3D picking (v0.5+).
 extends Node3D
 
-var arena: ArenaBuilder = null
-var figures: FigureManager = null
-var ball: BallVisual = null
-var camera_rig: CameraRig = null
+const ArenaBuilderScript = preload("res://scripts/arena_builder.gd")
+const FigureManagerScript = preload("res://scripts/figure_manager.gd")
+const BallVisualScript = preload("res://scripts/ball_visual.gd")
+const CameraRigScript = preload("res://scripts/camera_rig.gd")
+const StadiumAtmosphereScript = preload("res://scripts/stadium_atmosphere.gd")
+const HudScript = preload("res://scripts/hud.gd")
+
+var arena: Node3D = null
+var figures: Node3D = null
+var ball: Node3D = null
+var camera_rig: Node3D = null
 var hud: CanvasLayer = null
-var atmosphere: StadiumAtmosphere = null
+var atmosphere: Node3D = null
 
 var auto_play := false
 var _auto_timer: Timer = null
@@ -17,33 +24,33 @@ var _selected_figure_name: String = ""
 
 
 func _ready() -> void:
-	arena = ArenaBuilder.new()
+	arena = ArenaBuilderScript.new()
 	arena.name = "Arena"
 	add_child(arena)
 	arena.build()
 
-	atmosphere = StadiumAtmosphere.new()
+	atmosphere = StadiumAtmosphereScript.new()
 	atmosphere.name = "Atmosphere"
 	add_child(atmosphere)
 	atmosphere.build()
 
-	figures = FigureManager.new()
+	figures = FigureManagerScript.new()
 	figures.name = "Figures"
 	figures.arena = arena
 	add_child(figures)
 
-	ball = BallVisual.new()
+	ball = BallVisualScript.new()
 	ball.name = "Ball"
 	ball.arena = arena
 	add_child(ball)
 
-	camera_rig = CameraRig.new()
+	camera_rig = CameraRigScript.new()
 	camera_rig.name = "CameraRig"
 	add_child(camera_rig)
 
 	_setup_lighting()
 
-	hud = load("res://scripts/hud.gd").new()
+	hud = HudScript.new()
 	hud.name = "HUD"
 	add_child(hud)
 	if hud.has_signal("auto_play_toggled"):
@@ -73,7 +80,7 @@ func _process(_delta: float) -> void:
 	var ball_data: Dictionary = GameBridge.state.get("ball", {}) if GameBridge else {}
 	var carrier_name = ball_data.get("carrier", null)
 	if carrier_name is String and carrier_name != "":
-		var cp := figures.get_figure_world_pos(carrier_name)
+		var cp: Vector3 = figures.get_figure_world_pos(carrier_name)
 		camera_rig.follow_target_pos = cp if cp != Vector3.ZERO else ball.global_position
 	else:
 		camera_rig.follow_target_pos = ball.global_position
@@ -111,7 +118,7 @@ func _handle_board_click(screen_pos: Vector2) -> void:
 		return
 	var origin := cam.project_ray_origin(screen_pos)
 	var dir := cam.project_ray_normal(screen_pos)
-	var hit := arena.ray_pick_square(origin, dir)
+	var hit: Dictionary = arena.ray_pick_square(origin, dir)
 	if hit.is_empty():
 		return
 
@@ -237,12 +244,12 @@ func _setup_lighting() -> void:
 		var light := SpotLight3D.new()
 		light.name = "Floodlight_%d" % i
 		light.position = floodlight_positions[i]
-		light.look_at(Vector3.ZERO, Vector3.UP)
 		light.light_energy = 2.5
 		light.light_color = Color(1.0, 0.95, 0.85)
 		light.spot_range = 55.0
 		light.spot_angle = 50.0
 		add_child(light)
+		light.look_at(Vector3.ZERO, Vector3.UP)
 
 		var rig := MeshInstance3D.new()
 		var box := BoxMesh.new()
