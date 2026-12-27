@@ -1,6 +1,6 @@
 # Roozerball
 
-A fully-implemented Python engine (**v0.7.0**) with a **unified Pygame-CE desktop & browser (WebAssembly / `pygbag`) GUI**, a **playable Godot 3D front-end**, **10-team League & Playoff Season Mode**, **procedural PCM audio**, and a **Tkinter fallback** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
+A fully-implemented Python engine (**v0.8.0**) with **8-bit pixel-art skaters & motorcycles** in the **Pygame-CE desktop & browser (`pygbag`) GUI**, **articulated 3D voxel skaters & motorcycles** in the **playable Godot 3D front-end**, **10-team League & Playoff Season Mode**, **procedural PCM audio**, and a **Tkinter fallback** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
 
 The **Godot 3D front-end** delivers an interactive 3D arena experience with batched `MultiMesh` track & crowd geometry, 3D click-to-move/target controls, temperature-based glowing ball, stadium floodlights, multi-camera system (overhead / trackside / goal-cam), and a full HUD overlay — driven by the Python engine over a persistent `--stdio` JSON-lines pipe. The **Unified Pygame-CE GUI** consolidates Low / Medium / High graphics presets, procedural sound effects, two-player Hot-Seat, AI difficulty/profiles, Undo/Redo, JSON Save/Load, full uncut match-log export, and browser play via **`pygbag`**.
 
@@ -171,6 +171,7 @@ The Pygame window opens at 1500 × 900 px with all Tier 3 features plus procedur
 | `P` | Play Turn |
 | `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
 | `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
+| `V` | Toggle **8-Bit Pixel Characters & Bikes** vs **Classic Board Tokens** |
 | `Q` | Cycle Graphics Quality (`Low` / `Medium` / `High`) |
 | `M` | Mute / Unmute procedural audio |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
@@ -199,6 +200,7 @@ The Pygame window opens at 1500 × 900 px with all Tier 2 features plus scene-gr
 | `P` | Play Turn |
 | `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
 | `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
+| `V` | Toggle **8-Bit Pixel Characters & Bikes** vs **Classic Board Tokens** |
 | `Q` | Cycle Graphics Quality (`Low` / `Medium` / `High`) |
 | `M` | Mute / Unmute procedural audio |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
@@ -494,7 +496,8 @@ Implemented across **v0.2 – v0.7**:
 - **Persistence & Analytics (v0.4)**: JSON save/load, phase-level undo/redo, structured `GameEvent` stream, post-match box-score stats, non-blocking `pending_decision` state machine, and full uncut match-log export (`logs/` on desktop or browser download on web).
 - **Playable Godot 3D (v0.5)**: Persistent `--stdio` JSON-lines bridge, batched `MultiMeshInstance3D` track & crowd rendering, and 3D raycast click-to-play.
 - **Unified Pygame-CE & WebAssembly (v0.6)**: Low/Medium/High quality presets, 2-player Hot-Seat, `pygbag` browser build (`main.py` + `pygbag.ini`), and GitHub Actions CI.
-- **Season Mode & Procedural Audio (v0.7)**: 10-team Aussie League & Playoff manager (`roozerball.league`, `roozerball.season_cli`) and zero-asset 16-bit PCM stereo sound synthesiser (`roozerball.audio`).
+- **Season Mode & Procedural Audio (v0.7)**: 10-team Aussie League & Playoff manager (`roozerball.league`, `roozerball.season_cli`) with full team/player CSV/JSON/TXT analytics exports and zero-asset 16-bit PCM stereo sound synthesiser (`roozerball.audio`).
+- **8-Bit & 3D Voxel Character Graphics (v0.8)**: Procedural 8-bit pixel-art men, women & motorcycles (`roozerball.gui_tier4.sprites`, `[V]` toggle) with circular-arc skating in Pygame/Web, plus articulated 3D voxel men, women & motorcycles with spinning wheels, tow cables, and banked circular-arc skating in Godot 3D (`godot/scripts/figure_manager.gd`).
 
 Future ideas for **v0.8+**:
 - **Online multiplayer** — WebSocket / LAN lobby wrapping the JSON decision protocol

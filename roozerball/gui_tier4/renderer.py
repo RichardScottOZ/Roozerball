@@ -104,6 +104,7 @@ from roozerball.gui_tier4.constants import (
 from roozerball.gui_tier4.effects import PostProcessor
 from roozerball.gui_tier4.particles import ParticleSystem
 from roozerball.gui_tier4.scene import AnimationController, SceneNode, Transform
+from roozerball.gui_tier4.sprites import PixelSpriteCache
 from roozerball.gui_tier4.textures import CrowdGenerator, StadiumRenderer, TrackTextureGenerator
 
 
@@ -281,8 +282,11 @@ class BoardRenderer:
         self._goal_flash_timer: float = 0.0
         self._time_accum: float = 0.0
 
-        # Isometric perspective toggle
+        # Isometric perspective toggle & 8-bit pixel character mode (v0.8+)
         self.isometric = ISO_ENABLED_DEFAULT
+        self.retro_sprites: bool = True
+        self._sprite_cache = PixelSpriteCache()
+        self._fig_polar: Dict[int, List[float]] = {}
 
         # Tier 4: Procedural textures and environment
         self._track_texture = TrackTextureGenerator()
@@ -325,6 +329,8 @@ class BoardRenderer:
         ox, oy = self.post_processor.screen_shake.offset
         self.camera.set_shake(ox, oy)
 
+        active_fids = set()
+        lerp_t = min(1.0, max(0.05, dt_ms * 0.011))
         for fig in game.all_figures():
             anim = self.get_anim(fig)
             if fig.has_moved:
@@ -336,6 +342,35 @@ class BoardRenderer:
             else:
                 anim.set_action("idle", ANIM_FRAMES_IDLE)
             anim.update(dt_ms)
+
+            sq = game.board.find_square_of_figure(fig) if fig.is_on_field else None
+            if sq is not None:
+                fid = id(fig)
+                active_fids.add(fid)
+                tx, ty = _slot_center(sq, fig.slot_index or 0)
+                tgt_a = math.atan2(ty - BOARD_CY, tx - BOARD_CX)
+                tgt_r = math.hypot(tx - BOARD_CX, ty - BOARD_CY)
+                st = self._fig_polar.get(fid)
+                if st is None:
+                    self._fig_polar[fid] = [tgt_a, tgt_r, 0.0]
+                else:
+                    diff_a = (tgt_a - st[0] + math.pi) % (2.0 * math.pi) - math.pi
+                    arc_spd = abs(diff_a) * st[1] + abs(tgt_r - st[1])
+                    st[0] = st[0] + diff_a * lerp_t
+                    st[1] = st[1] + (tgt_r - st[1]) * lerp_t
+                    st[2] = arc_spd
+
+        for dead_fid in [k for k in self._fig_polar if k not in active_fids]:
+            del self._fig_polar[dead_fid]
+
+    def _figure_world_pos(self, fig: Any, sq: Any) -> Tuple[float, float, float, float]:
+        """Return smoothly arc-interpolated (wx, wy, angle, arc_speed) for *fig*."""
+        st = self._fig_polar.get(id(fig))
+        if st is None:
+            wx, wy = _slot_center(sq, fig.slot_index or 0)
+            return wx, wy, math.atan2(wy - BOARD_CY, wx - BOARD_CX), 0.0
+        ang, rad, spd = st[0], st[1], st[2]
+        return BOARD_CX + math.cos(ang) * rad, BOARD_CY + math.sin(ang) * rad, ang, spd
 
     def _w2s(self, wx: float, wy: float) -> Tuple[float, float]:
         sx, sy = self.camera.world_to_screen(wx, wy)
@@ -846,7 +881,7 @@ class BoardRenderer:
             sq = game.board.find_square_of_figure(fig)
             if sq is None:
                 continue
-            wx, wy = _slot_center(sq, fig.slot_index or 0)
+            wx, wy, cur_angle, arc_speed = self._figure_world_pos(fig, sq)
             sx, sy = self._w2s(wx, wy)
             isx, isy = int(sx), int(sy)
 
@@ -892,7 +927,7 @@ class BoardRenderer:
             sq = game.board.find_square_of_figure(fig)
             if sq is None:
                 continue
-            wx, wy = _slot_center(sq, fig.slot_index or 0)
+            wx, wy, cur_angle, arc_speed = self._figure_world_pos(fig, sq)
             sx, sy = self._w2s(wx, wy)
             isx, isy = int(sx), int(sy)
 
@@ -967,96 +1002,143 @@ class BoardRenderer:
                     (draw_x - glow_r - 2, draw_y - glow_r - 2),
                 )
 
-            # Type-specific shape (same as Tier 3)
-            if ftype == "biker":
-                pts = [
-                    (draw_x, draw_y - draw_r),
-                    (draw_x + draw_r, draw_y),
-                    (draw_x, draw_y + draw_r),
-                    (draw_x - draw_r, draw_y),
-                ]
-                pygame.draw.polygon(surface, fill, pts)
-                pygame.draw.polygon(
-                    surface, (255, 255, 255), pts, max(1, int(2 * z)),
+            # 8-Bit Retro Pixel-Art Characters & Motorcycles (v0.8+) or Classic Board Tokens
+            if self.retro_sprites:
+                is_down = fig.needs_stand_up or fig.status in (
+                    FigureStatus.FALLEN,
+                    FigureStatus.UNCONSCIOUS,
+                    FigureStatus.DEAD,
                 )
-                inner_pts = [
-                    (draw_x, draw_y - sr),
-                    (draw_x + sr, draw_y),
-                    (draw_x, draw_y + sr),
-                    (draw_x - sr, draw_y),
-                ]
-                if sr > 1:
-                    pygame.draw.polygon(surface, accent, inner_pts)
-            elif ftype == "catcher":
-                rect = pygame.Rect(
-                    draw_x - draw_r,
-                    draw_y - int(draw_r * 0.8),
-                    draw_r * 2,
-                    int(draw_r * 1.6),
+                injured_dim = fig.status in (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD)
+                if is_down:
+                    pose = "fallen"
+                elif fig.status == FigureStatus.MAN_TO_MAN:
+                    pose = "brawl"
+                else:
+                    cadence_ms = 135.0 if (fig.has_moved or arc_speed > 1.5) else 420.0
+                    step_idx = (int(self._time_accum / cadence_ms) + (id(fig) % 7)) % 2
+                    pose = "stride_1" if step_idx == 1 else "stride_0"
+
+                face_left = math.sin(cur_angle) < 0.0
+                px_scale = max(1, int(round(2.0 * z)))
+                spr = self._sprite_cache.get_sprite(
+                    name=fig.name,
+                    fig_type=ftype,
+                    team_side=team_side,
+                    pose=pose,
+                    pixel_scale=px_scale,
+                    face_left=face_left,
+                    injured_dim=injured_dim,
                 )
-                pygame.draw.ellipse(surface, fill, rect)
-                pygame.draw.ellipse(
-                    surface, (255, 255, 255), rect, max(1, int(2 * z)),
+                sw, sh = spr.get_size()
+                surface.blit(spr, (draw_x - sw // 2, draw_y - sh // 2))
+
+                # Small crisp role badge at bottom-right of sprite
+                badge_font = self._font(max(6, int(8 * z)), bold=True)
+                badge_lbl = badge_font.render(label, True, (255, 255, 255))
+                bx_lbl = draw_x + sw // 2 - badge_lbl.get_width() // 2 + 1
+                by_lbl = draw_y + sh // 2 - badge_lbl.get_height() + 2
+                badge_bg = pygame.Rect(
+                    bx_lbl - 2, by_lbl - 1,
+                    badge_lbl.get_width() + 4, badge_lbl.get_height() + 1,
                 )
-                inner_rect = pygame.Rect(
-                    draw_x - int(draw_r * 0.5),
-                    draw_y - int(draw_r * 0.5),
-                    draw_r,
-                    draw_r,
-                )
-                pygame.draw.ellipse(surface, accent, inner_rect)
-            elif ftype == "speeder":
-                pts = [
-                    (draw_x, draw_y - draw_r),
-                    (draw_x + int(draw_r * 0.9), draw_y + int(draw_r * 0.7)),
-                    (draw_x - int(draw_r * 0.9), draw_y + int(draw_r * 0.7)),
-                ]
-                pygame.draw.polygon(surface, fill, pts)
-                pygame.draw.polygon(
-                    surface, (255, 255, 255), pts, max(1, int(2 * z)),
-                )
-                pygame.draw.line(
-                    surface, accent,
-                    (draw_x - int(draw_r * 0.6), draw_y + int(draw_r * 0.3)),
-                    (draw_x + int(draw_r * 0.6), draw_y + int(draw_r * 0.3)),
-                    max(1, int(z)),
-                )
-            else:  # bruiser
-                pygame.draw.circle(surface, fill, (draw_x, draw_y), draw_r)
-                pygame.draw.circle(
-                    surface, (255, 255, 255),
-                    (draw_x, draw_y), draw_r, max(1, int(2 * z)),
-                )
-                inner_r = int(sr * 0.6)
-                if inner_r > 0:
+                pygame.draw.rect(surface, accent, badge_bg, border_radius=3)
+                pygame.draw.rect(surface, (220, 230, 245), badge_bg, 1, border_radius=3)
+                surface.blit(badge_lbl, (bx_lbl, by_lbl))
+                hit_half_w = max(draw_r, sw // 2)
+                hit_half_h = max(draw_r, sh // 2)
+            else:
+                if ftype == "biker":
+                    pts = [
+                        (draw_x, draw_y - draw_r),
+                        (draw_x + draw_r, draw_y),
+                        (draw_x, draw_y + draw_r),
+                        (draw_x - draw_r, draw_y),
+                    ]
+                    pygame.draw.polygon(surface, fill, pts)
+                    pygame.draw.polygon(
+                        surface, (255, 255, 255), pts, max(1, int(2 * z)),
+                    )
+                    inner_pts = [
+                        (draw_x, draw_y - sr),
+                        (draw_x + sr, draw_y),
+                        (draw_x, draw_y + sr),
+                        (draw_x - sr, draw_y),
+                    ]
+                    if sr > 1:
+                        pygame.draw.polygon(surface, accent, inner_pts)
+                elif ftype == "catcher":
+                    rect = pygame.Rect(
+                        draw_x - draw_r,
+                        draw_y - int(draw_r * 0.8),
+                        draw_r * 2,
+                        int(draw_r * 1.6),
+                    )
+                    pygame.draw.ellipse(surface, fill, rect)
+                    pygame.draw.ellipse(
+                        surface, (255, 255, 255), rect, max(1, int(2 * z)),
+                    )
+                    inner_rect = pygame.Rect(
+                        draw_x - int(draw_r * 0.5),
+                        draw_y - int(draw_r * 0.5),
+                        draw_r,
+                        draw_r,
+                    )
+                    pygame.draw.ellipse(surface, accent, inner_rect)
+                elif ftype == "speeder":
+                    pts = [
+                        (draw_x, draw_y - draw_r),
+                        (draw_x + int(draw_r * 0.9), draw_y + int(draw_r * 0.7)),
+                        (draw_x - int(draw_r * 0.9), draw_y + int(draw_r * 0.7)),
+                    ]
+                    pygame.draw.polygon(surface, fill, pts)
+                    pygame.draw.polygon(
+                        surface, (255, 255, 255), pts, max(1, int(2 * z)),
+                    )
+                    pygame.draw.line(
+                        surface, accent,
+                        (draw_x - int(draw_r * 0.6), draw_y + int(draw_r * 0.3)),
+                        (draw_x + int(draw_r * 0.6), draw_y + int(draw_r * 0.3)),
+                        max(1, int(z)),
+                    )
+                else:  # bruiser
+                    pygame.draw.circle(surface, fill, (draw_x, draw_y), draw_r)
                     pygame.draw.circle(
-                        surface, accent, (draw_x, draw_y), inner_r,
+                        surface, (255, 255, 255),
+                        (draw_x, draw_y), draw_r, max(1, int(2 * z)),
+                    )
+                    inner_r = int(sr * 0.6)
+                    if inner_r > 0:
+                        pygame.draw.circle(
+                            surface, accent, (draw_x, draw_y), inner_r,
+                        )
+
+                # Tier 4: Specular highlight spot (top-left)
+                spec_r = max(1, draw_r // 3)
+                spec_x = draw_x - draw_r // 4
+                spec_y = draw_y - draw_r // 4
+                if spec_r > 0:
+                    spec_surf = pygame.Surface(
+                        (spec_r * 2 + 4, spec_r * 2 + 4), pygame.SRCALPHA,
+                    )
+                    pygame.draw.circle(
+                        spec_surf, (*specular, 80),
+                        (spec_r + 2, spec_r + 2), spec_r,
+                    )
+                    surface.blit(
+                        spec_surf,
+                        (spec_x - spec_r - 2, spec_y - spec_r - 2),
                     )
 
-            # Tier 4: Specular highlight spot (top-left)
-            spec_r = max(1, draw_r // 3)
-            spec_x = draw_x - draw_r // 4
-            spec_y = draw_y - draw_r // 4
-            if spec_r > 0:
-                spec_surf = pygame.Surface(
-                    (spec_r * 2 + 4, spec_r * 2 + 4), pygame.SRCALPHA,
-                )
-                pygame.draw.circle(
-                    spec_surf, (*specular, 80),
-                    (spec_r + 2, spec_r + 2), spec_r,
-                )
+                # Type label
+                font = self._font(max(7, int(10 * z)), bold=True)
+                lbl = font.render(label, True, (255, 255, 255))
                 surface.blit(
-                    spec_surf,
-                    (spec_x - spec_r - 2, spec_y - spec_r - 2),
+                    lbl,
+                    (draw_x - lbl.get_width() // 2, draw_y - lbl.get_height() // 2),
                 )
-
-            # Type label
-            font = self._font(max(7, int(10 * z)), bold=True)
-            lbl = font.render(label, True, (255, 255, 255))
-            surface.blit(
-                lbl,
-                (draw_x - lbl.get_width() // 2, draw_y - lbl.get_height() // 2),
-            )
+                hit_half_w = draw_r
+                hit_half_h = draw_r
 
             # Ball indicator
             if fig.has_ball:
@@ -1095,7 +1177,7 @@ class BoardRenderer:
 
             # Store rect for click detection
             hit_rect = pygame.Rect(
-                draw_x - draw_r, draw_y - draw_r, draw_r * 2, draw_r * 2,
+                draw_x - hit_half_w, draw_y - hit_half_h, hit_half_w * 2, hit_half_h * 2,
             )
             self.figure_rects[id(fig)] = (hit_rect, fig)
 

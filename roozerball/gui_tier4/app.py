@@ -66,7 +66,7 @@ class Tier4App:
 
     def __init__(self, game: Optional[Game] = None, quality: str = "high") -> None:
         pygame.init()
-        pygame.display.set_caption(f"{WINDOW_TITLE} (v0.7)")
+        pygame.display.set_caption(f"{WINDOW_TITLE} (v0.8)")
         if sys.platform == "emscripten":
             _flags = 0
         else:
@@ -113,6 +113,7 @@ class Tier4App:
             "Play Turn": self.play_turn,
             "Undo": self.undo_step,
             "Export Log": self.export_log,
+            "Sprites": self.toggle_sprites,
             "Quality": self.cycle_quality,
             "Grab Tow": self._start_tow_attach,
             "Release Tow": self._start_tow_detach,
@@ -289,6 +290,8 @@ class Tier4App:
             self.renderer.camera.reset()
         elif event.key == pygame.K_i:
             self.renderer.isometric = not self.renderer.isometric
+        elif event.key == pygame.K_v:
+            self.toggle_sprites()
         elif event.key == pygame.K_q:
             self.cycle_quality()
         elif event.key == pygame.K_g:
@@ -298,6 +301,11 @@ class Tier4App:
         elif event.key == pygame.K_m and self.audio is not None:
             muted = self.audio.toggle_mute()
             self.control_bar.set_interaction("Audio: MUTED" if muted else "Audio: ON")
+
+    def toggle_sprites(self) -> None:
+        self.renderer.retro_sprites = not self.renderer.retro_sprites
+        style = "8-BIT CHARACTERS" if self.renderer.retro_sprites else "BOARD TOKENS"
+        self.control_bar.set_interaction(f"Figure Style: {style}  (press V to toggle)")
 
     def cycle_quality(self) -> None:
         q = self.renderer.post_processor.cycle_quality()
@@ -324,8 +332,9 @@ class Tier4App:
             return
         ai_name = AI_PRESETS[self.ai_index].split(":")[0].upper()
         q = self.renderer.post_processor.quality.upper()
+        style = "8-BIT" if self.renderer.retro_sprites else "TOKENS"
         self.control_bar.set_interaction(
-            f"{self.game_mode} | AI: {ai_name} [D] | Mode [G] | GFX: {q} [Q] | Log [Ctrl+E]"
+            f"{self.game_mode} | AI: {ai_name}[D] | Mode[G] | {style}[V] | GFX:{q}[Q] | Log[Ctrl+E]"
         )
 
     # ------------------------------------------------------------------

@@ -68,10 +68,22 @@ func _ready() -> void:
 		GameBridge.engine_ready.connect(_on_engine_ready)
 
 	var all_args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
+	var auto_turns := 0
+	for arg in all_args:
+		if arg.begins_with("--screenshot-turns="):
+			auto_turns = int(arg.substr(19))
+		elif arg == "--screenshot-closeup":
+			camera_rig.current_mode = camera_rig.Mode.FOLLOW_PLAYER
+			camera_rig.follow_close_distance = 6.2
 	for arg in all_args:
 		if arg.begins_with("--screenshot="):
 			var shot_path := arg.substr(13)
-			get_tree().create_timer(2.2).timeout.connect(func() -> void:
+			if auto_turns > 0:
+				GameBridge.engine_ready.connect(func() -> void:
+					for _t in range(auto_turns):
+						GameBridge.play_turn()
+				)
+			get_tree().create_timer(2.8).timeout.connect(func() -> void:
 				await RenderingServer.frame_post_draw
 				get_viewport().get_texture().get_image().save_png(shot_path)
 				get_tree().quit()
