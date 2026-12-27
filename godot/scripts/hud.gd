@@ -300,7 +300,13 @@ func _update_log(state: Dictionary) -> void:
 		var raw: String = str(line)
 		var safe := _escape_bbcode(raw)
 		if "GOAL!" in raw or "Goal!" in raw:
-			_log_box.append_text("[color=#ffcc00]%s[/color]\n" % safe)
+			_log_box.append_text("[color=#4bf58c][b]%s[/b][/color]\n" % safe)
+		elif "scoring attempt" in raw.to_lower():
+			_log_box.append_text("[color=#ffd241][b]%s[/b][/color]\n" % safe)
+		elif raw.begins_with("Miss! Roll") or "missed shot" in raw.to_lower() or "goal negated" in raw.to_lower():
+			_log_box.append_text("[color=#ff7d5f]%s[/color]\n" % safe)
+		elif "ball activated for" in raw.to_lower():
+			_log_box.append_text("[color=#5adcff]%s[/color]\n" % safe)
 		elif "Brawl" in raw or "Swoop" in raw or "Assault" in raw or "Man-to-man" in raw:
 			_log_box.append_text("[color=#ff7777]%s[/color]\n" % safe)
 		elif "Cannon" in raw:

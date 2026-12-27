@@ -1326,8 +1326,17 @@ class RoozerballApp(tk.Tk if tk is not None else object):
 
     def _refresh_log(self) -> None:
         self.log_list.delete(0, tk.END)
-        for entry in self.game.log:
+        for idx, entry in enumerate(self.game.log):
             self.log_list.insert(tk.END, entry)
+            low = entry.lower()
+            if ">>> goal!" in low or entry.startswith("GOAL! Roll"):
+                self.log_list.itemconfig(idx, fg="#15803d")
+            elif "scoring attempt" in low:
+                self.log_list.itemconfig(idx, fg="#b45309")
+            elif entry.startswith("Miss! Roll") or "missed shot" in low or "goal negated" in low:
+                self.log_list.itemconfig(idx, fg="#c2410c")
+            elif "to penalty box" in low or "ejected" in low:
+                self.log_list.itemconfig(idx, fg="#dc2626")
         if self.game.log:
             self.log_list.yview_moveto(1.0)
 

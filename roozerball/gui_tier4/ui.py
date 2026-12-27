@@ -314,11 +314,38 @@ class TextInput:
 # ---------------------------------------------------------------------------
 
 
+def _log_entry_style(entry: str) -> Tuple[Tuple[int, int, int], bool]:
+    """Return (rgb_color, bold) for a Replay Log line so scoring attempts & goals pop."""
+    low = entry.lower()
+    if ">>> goal!" in low or entry.startswith("GOAL! Roll"):
+        return (75, 245, 140), True
+    if "scoring attempt" in low:
+        return (255, 210, 65), True
+    if entry.startswith("Miss! Roll") or "missed shot" in low or "goal negated" in low:
+        return (255, 125, 95), True
+    if "ball activated for" in low:
+        return (90, 220, 255), False
+    if "to penalty box" in low or "ejected" in low:
+        return TEXT_DANGER, True
+    return TEXT_SECONDARY, False
+
+
 class SidePanel:
     """Right-side information panels with glass-morphism backgrounds."""
 
     def __init__(self) -> None:
         self._scroll_y = 0
+        self._log_scroll_offset: int = 0
+
+    def scroll_log(self, wheel_y: int, total_entries: int) -> None:
+        step = 4
+        if wheel_y > 0:
+            self._log_scroll_offset = min(max(0, total_entries - 8), self._log_scroll_offset + step)
+        elif wheel_y < 0:
+            self._log_scroll_offset = max(0, self._log_scroll_offset - step)
+
+    def reset_log_scroll(self) -> None:
+        self._log_scroll_offset = 0
 
     def draw(
         self,
@@ -510,20 +537,34 @@ class SidePanel:
     def _section_log(
         self, surface: pygame.Surface, x: int, y: int, w: int, game: Any,
     ) -> int:
-        entries = game.log[-MAX_LOG_DISPLAY:] if game.log else []
-        recent = entries[-8:]
-        h = max(28, 20 + len(recent) * 13)
-        iy = self._draw_section(surface, x, y, w, h, "Replay Log")
-        font = _font(FONT_SIZE_SMALL)
-        if not recent:
-            txt = font.render("No events yet", True, TEXT_SECONDARY)
+        entries = game.log if game.log else []
+        avail_h = max(124, WINDOW_HEIGHT - y - 12)
+        line_h = 13
+        max_lines = max(8, (avail_h - 24) // line_h)
+
+        total = len(entries)
+        max_offset = max(0, total - max_lines)
+        offset = min(self._log_scroll_offset, max_offset)
+        end_idx = total - offset
+        start_idx = max(0, end_idx - max_lines)
+        visible = entries[start_idx:end_idx]
+
+        h = max(avail_h, 24 + len(visible) * line_h)
+        title = "Replay Log (wheel to scroll)" if offset == 0 else f"Replay Log (-{offset} lines)"
+        iy = self._draw_section(surface, x, y, w, h, title)
+        font_reg = _font(FONT_SIZE_SMALL)
+        font_bold = _font(FONT_SIZE_SMALL, bold=True)
+        if not visible:
+            txt = font_reg.render("No events yet", True, TEXT_SECONDARY)
             surface.blit(txt, (x + PANEL_PADDING, iy))
         else:
-            for entry in recent:
+            for entry in visible:
+                color, is_bold = _log_entry_style(entry)
+                fnt = font_bold if is_bold else font_reg
                 truncated = entry[:MAX_LOG_ENTRY_LENGTH]
-                txt = font.render(truncated, True, TEXT_SECONDARY)
+                txt = fnt.render(truncated, True, color)
                 surface.blit(txt, (x + PANEL_PADDING, iy))
-                iy += 13
+                iy += line_h
         return y + h + PANEL_SECTION_GAP
 
 

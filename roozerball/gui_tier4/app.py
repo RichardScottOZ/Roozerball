@@ -192,7 +192,10 @@ class Tier4App:
                     self._on_left_click(event.pos)
 
             elif event.type == pygame.MOUSEWHEEL:
-                if event.y > 0:
+                mx, _ = pygame.mouse.get_pos()
+                if mx >= 910:
+                    self.panel.scroll_log(event.y, len(self.game.log))
+                elif event.y > 0:
                     self.renderer.camera.zoom_in()
                 elif event.y < 0:
                     self.renderer.camera.zoom_out()
@@ -473,6 +476,7 @@ class Tier4App:
             return
         old_scores = dict(self.game.snapshot()["scores"])
         result = self.game.advance_phase()
+        self.panel.reset_log_scroll()
         self._invalidate_move_cache()
         self._trigger_phase_effects(result, old_scores)
         self._sync_pending_prompt()
@@ -487,6 +491,7 @@ class Tier4App:
             return
         old_scores = dict(self.game.snapshot()["scores"])
         results = self.game.play_turn()
+        self.panel.reset_log_scroll()
         self._invalidate_move_cache()
         for result in results:
             self._trigger_phase_effects(result, old_scores)
