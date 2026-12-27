@@ -59,7 +59,7 @@ func _ready() -> void:
 	_light.light_energy = 0.0
 	_light.omni_range = 3.0
 	_light.light_color = Color(1.0, 0.5, 0.2)
-	_light.shadow_enabled = true
+	_light.shadow_enabled = false
 	add_child(_light)
 
 	visible = false

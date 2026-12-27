@@ -1,29 +1,50 @@
-## HUD — 2D overlay showing scoreboard, phase indicator, game log,
-## and penalty-box display on top of the 3D arena.
+## HUD — Resolution-independent 2D overlay & interactive controls for Godot 3D (v0.5+).
+##
+## Improvements in v0.5:
+## - Proper Control anchors so panels adapt to any window resolution / aspect ratio.
+## - Interactive toolbar (Step, Play Turn, Auto, Undo, Mode HvC/CvC/Hot-Seat, AI difficulty, New Match).
+## - Interactive Decision Banner (click highlighted 3D square or Skip Move; Shoot / Hold Ball buttons).
+## - Selected figure inspector + fixed penalty-box VBox layout (with minutes) + BBCode escaping.
 extends CanvasLayer
 
-# ── node references (created in _ready) ──────────────────────────────
+signal auto_play_toggled(enabled: bool)
+
+var _root: Control = null
 var _scoreboard_label: Label = null
 var _phase_label: Label = null
 var _log_box: RichTextLabel = null
-var _controls_label: Label = null
-var _penalty_panel: VBoxContainer = null
-var _auto_indicator: Label = null
+var _penalty_list: VBoxContainer = null
+var _inspector_label: Label = null
+var _decision_panel: PanelContainer = null
+var _decision_label: Label = null
+var _shoot_btn: Button = null
+var _hold_btn: Button = null
+var _skip_move_btn: Button = null
+var _auto_btn: Button = null
+var _undo_btn: Button = null
+var _mode_btn: Button = null
+var _ai_btn: Button = null
 var _bridge_status_label: Label = null
 
-# Style constants.
-const PANEL_BG := Color(0.05, 0.05, 0.12, 0.85)
+var _modes := ["cvc", "hvc", "hvh"]
+var _mode_labels := {"cvc": "Mode: Watch (CvC)", "hvc": "Mode: Play (HvC)", "hvh": "Mode: Hot-Seat (2P)"}
+var _mode_idx := 0
+
+var _ais := ["easy:balanced", "normal:balanced", "hard:aggressive"]
+var _ai_labels := {"easy:balanced": "AI: Easy", "normal:balanced": "AI: Normal", "hard:aggressive": "AI: Hard"}
+var _ai_idx := 1
+
+const PANEL_BG := Color(0.05, 0.05, 0.12, 0.86)
 const ACCENT := Color(0.92, 0.27, 0.38)
 const TEXT_COLOR := Color(0.92, 0.92, 0.95)
-const HOME_COLOR := Color(0.3, 0.6, 1.0)
-const VISITOR_COLOR := Color(1.0, 0.3, 0.3)
+const HOME_COLOR := Color(0.35, 0.68, 1.0)
+const VISITOR_COLOR := Color(1.0, 0.38, 0.38)
 
 
 func _ready() -> void:
 	layer = 1
 	_build_ui()
 
-	# Connect to GameBridge signals.
 	if GameBridge:
 		GameBridge.state_updated.connect(_on_state_updated)
 		GameBridge.bridge_error.connect(_on_bridge_error)
@@ -32,138 +53,242 @@ func _ready() -> void:
 
 
 func _build_ui() -> void:
-	# ── Scoreboard (top-centre) ──────────────────────────────────────
-	var score_panel := _make_panel(Vector2(660, 10), Vector2(600, 90))
-	_scoreboard_label = Label.new()
-	_scoreboard_label.text = "HOME 0 — 0 VISITOR"
-	_scoreboard_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_scoreboard_label.add_theme_font_size_override("font_size", 28)
-	_scoreboard_label.add_theme_color_override("font_color", TEXT_COLOR)
-	_scoreboard_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	score_panel.add_child(_scoreboard_label)
-	add_child(score_panel)
+	_root = Control.new()
+	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_root)
 
-	# ── Phase indicator (top-left) ───────────────────────────────────
-	var phase_panel := _make_panel(Vector2(10, 10), Vector2(350, 80))
+	# ── Top-left: Phase + Action Toolbar ─────────────────────────────
+	var top_left := _make_anchored_panel(0.0, 0.0, 0.0, 0.0, 12, 12, 540, 118)
+	var tl_vbox := VBoxContainer.new()
+	tl_vbox.add_theme_constant_override("separation", 6)
+	top_left.add_child(tl_vbox)
+
 	_phase_label = Label.new()
 	_phase_label.text = "Phase: Setup"
-	_phase_label.add_theme_font_size_override("font_size", 20)
+	_phase_label.add_theme_font_size_override("font_size", 18)
 	_phase_label.add_theme_color_override("font_color", ACCENT)
-	_phase_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	phase_panel.add_child(_phase_label)
-	add_child(phase_panel)
+	tl_vbox.add_child(_phase_label)
 
-	# ── Game log (bottom-left) ───────────────────────────────────────
-	var log_panel := _make_panel(Vector2(10, 600), Vector2(550, 460))
+	var row1 := HBoxContainer.new()
+	row1.add_theme_constant_override("separation", 6)
+	tl_vbox.add_child(row1)
+
+	var step_btn := _make_btn("Next Phase", func(): GameBridge.advance_phase())
+	var turn_btn := _make_btn("Play Turn", func(): GameBridge.play_turn())
+	_auto_btn = _make_btn("Auto: OFF", func(): auto_play_toggled.emit(_auto_btn.text == "Auto: OFF"))
+	_undo_btn = _make_btn("Undo", func(): GameBridge.undo())
+	var save_btn := _make_btn("Save", func(): GameBridge.save_game())
+	var load_btn := _make_btn("Load", func(): GameBridge.load_game())
+	for b in [step_btn, turn_btn, _auto_btn, _undo_btn, save_btn, load_btn]:
+		row1.add_child(b)
+
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 6)
+	tl_vbox.add_child(row2)
+
+	_mode_btn = _make_btn(_mode_labels[_modes[_mode_idx]], _cycle_mode)
+	_ai_btn = _make_btn(_ai_labels[_ais[_ai_idx]], _cycle_ai)
+	var new_btn := _make_btn("New Match", _start_configured_match)
+	for b in [_mode_btn, _ai_btn, new_btn]:
+		row2.add_child(b)
+
+	# ── Top-centre: Scoreboard ───────────────────────────────────────
+	var score_panel := _make_anchored_panel(0.5, 0.0, 0.5, 0.0, -250, 12, 250, 96)
+	_scoreboard_label = Label.new()
+	_scoreboard_label.text = "WOMBATS  0 — 0  DROPBEARS"
+	_scoreboard_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_scoreboard_label.add_theme_font_size_override("font_size", 24)
+	_scoreboard_label.add_theme_color_override("font_color", TEXT_COLOR)
+	score_panel.add_child(_scoreboard_label)
+
+	# ── Top-centre (below scoreboard): Interactive Decision Banner ───
+	_decision_panel = _make_anchored_panel(0.5, 0.0, 0.5, 0.0, -270, 116, 270, 188)
+	_decision_panel.visible = false
+	var dec_hbox := HBoxContainer.new()
+	dec_hbox.add_theme_constant_override("separation", 10)
+	_decision_panel.add_child(dec_hbox)
+
+	_decision_label = Label.new()
+	_decision_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_decision_label.add_theme_font_size_override("font_size", 15)
+	_decision_label.add_theme_color_override("font_color", Color(0.3, 0.95, 1.0))
+	dec_hbox.add_child(_decision_label)
+
+	_shoot_btn = _make_btn("Shoot!", func(): GameBridge.submit_decision({"action": "shoot"}))
+	_hold_btn = _make_btn("Hold Ball", func(): GameBridge.submit_decision({"action": "hold"}))
+	_skip_move_btn = _make_btn("Hold Position", func(): GameBridge.submit_decision({"skip": true}))
+	dec_hbox.add_child(_shoot_btn)
+	dec_hbox.add_child(_hold_btn)
+	dec_hbox.add_child(_skip_move_btn)
+
+	# ── Bottom-left: Scrolling Game Log ──────────────────────────────
+	var log_panel := _make_anchored_panel(0.0, 1.0, 0.0, 1.0, 12, -360, 520, -12)
 	_log_box = RichTextLabel.new()
 	_log_box.bbcode_enabled = true
 	_log_box.scroll_following = true
-	_log_box.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_log_box.add_theme_font_size_override("normal_font_size", 14)
 	_log_box.add_theme_color_override("default_color", TEXT_COLOR)
 	log_panel.add_child(_log_box)
-	add_child(log_panel)
 
-	# ── Penalty box (right side) ─────────────────────────────────────
-	var penalty_container := _make_panel(Vector2(1560, 110), Vector2(350, 400))
-	var penalty_title := Label.new()
-	penalty_title.text = "⏱ Penalty Box"
-	penalty_title.add_theme_font_size_override("font_size", 18)
-	penalty_title.add_theme_color_override("font_color", ACCENT)
-	penalty_container.add_child(penalty_title)
-	_penalty_panel = VBoxContainer.new()
-	_penalty_panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_penalty_panel.offset_top = 30
-	penalty_container.add_child(_penalty_panel)
-	add_child(penalty_container)
+	# ── Top-right: Selected Figure Inspector + Penalty Box ───────────
+	var right_panel := _make_anchored_panel(1.0, 0.0, 1.0, 0.0, -350, 12, -12, 430)
+	var right_vbox := VBoxContainer.new()
+	right_vbox.add_theme_constant_override("separation", 8)
+	right_panel.add_child(right_vbox)
 
-	# ── Controls help (bottom-right) ─────────────────────────────────
-	var ctrl_panel := _make_panel(Vector2(1560, 860), Vector2(350, 200))
-	_controls_label = Label.new()
-	_controls_label.text = (
-		"[Space] Advance phase\n"
-		+ "[T] Play full turn\n"
-		+ "[A] Toggle auto-play\n"
-		+ "[1] Overhead  [2] Trackside  [3] Goal-cam\n"
-		+ "[4] Follow ball  [5] Follow player\n"
-		+ "[RMB/MMB drag] Orbit / tilt"
+	var insp_title := Label.new()
+	insp_title.text = "Selected Figure (click track)"
+	insp_title.add_theme_font_size_override("font_size", 16)
+	insp_title.add_theme_color_override("font_color", ACCENT)
+	right_vbox.add_child(insp_title)
+
+	_inspector_label = Label.new()
+	_inspector_label.text = "Click any figure on the 3D track to inspect stats."
+	_inspector_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_inspector_label.add_theme_font_size_override("font_size", 13)
+	_inspector_label.add_theme_color_override("font_color", TEXT_COLOR)
+	right_vbox.add_child(_inspector_label)
+
+	var sep := HSeparator.new()
+	right_vbox.add_child(sep)
+
+	var pen_title := Label.new()
+	pen_title.text = "Penalty / Recovery Box"
+	pen_title.add_theme_font_size_override("font_size", 16)
+	pen_title.add_theme_color_override("font_color", ACCENT)
+	right_vbox.add_child(pen_title)
+
+	_penalty_list = VBoxContainer.new()
+	right_vbox.add_child(_penalty_list)
+
+	# ── Bottom-right: Controls Help ──────────────────────────────────
+	var ctrl_panel := _make_anchored_panel(1.0, 1.0, 1.0, 1.0, -350, -190, -12, -12)
+	var ctrl_lbl := Label.new()
+	ctrl_lbl.text = (
+		"[LMB] Select figure / pick move square\n"
+		+ "[Space] Next Phase   [T] Play Turn   [A] Auto\n"
+		+ "[Ctrl+Z/Y] Undo/Redo   [Ctrl+S/O] Save/Load\n"
+		+ "[1-5] Cameras   [RMB/MMB drag] Orbit/tilt"
 	)
-	_controls_label.add_theme_font_size_override("font_size", 14)
-	_controls_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.7))
-	_controls_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	ctrl_panel.add_child(_controls_label)
-	add_child(ctrl_panel)
+	ctrl_lbl.add_theme_font_size_override("font_size", 13)
+	ctrl_lbl.add_theme_color_override("font_color", Color(0.68, 0.70, 0.80))
+	ctrl_panel.add_child(ctrl_lbl)
 
-	# ── Auto-play indicator ──────────────────────────────────────────
-	_auto_indicator = Label.new()
-	_auto_indicator.text = ""
-	_auto_indicator.add_theme_font_size_override("font_size", 22)
-	_auto_indicator.add_theme_color_override("font_color", Color(0.2, 1.0, 0.3))
-	_auto_indicator.position = Vector2(380, 20)
-	add_child(_auto_indicator)
-
-	# ── Bridge status indicator ──────────────────────────────────────
+	# ── Bridge status banner ─────────────────────────────────────────
 	_bridge_status_label = Label.new()
-	_bridge_status_label.text = "⏳ Connecting to Python engine..."
-	_bridge_status_label.add_theme_font_size_override("font_size", 16)
-	_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.7, 0.2))
-	_bridge_status_label.position = Vector2(660, 110)
-	_bridge_status_label.size = Vector2(600, 200)
+	_bridge_status_label.text = "Connecting to Python engine…"
+	_bridge_status_label.add_theme_font_size_override("font_size", 15)
+	_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.75, 0.25))
+	_bridge_status_label.anchor_left = 0.5
+	_bridge_status_label.anchor_right = 0.5
+	_bridge_status_label.offset_left = -280
+	_bridge_status_label.offset_right = 280
+	_bridge_status_label.offset_top = 195
+	_bridge_status_label.offset_bottom = 360
 	_bridge_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_bridge_status_label)
+	_root.add_child(_bridge_status_label)
 
 
-# ── state update ─────────────────────────────────────────────────────
+func _cycle_mode() -> void:
+	_mode_idx = (_mode_idx + 1) % _modes.size()
+	_mode_btn.text = _mode_labels[_modes[_mode_idx]]
+
+
+func _cycle_ai() -> void:
+	_ai_idx = (_ai_idx + 1) % _ais.size()
+	_ai_btn.text = _ai_labels[_ais[_ai_idx]]
+
+
+func _start_configured_match() -> void:
+	GameBridge.new_game("Wombats", "Dropbears", _modes[_mode_idx], _ais[_ai_idx])
+
 
 func _on_state_updated(state: Dictionary) -> void:
+	set_bridge_status(true)
 	_update_scoreboard(state)
 	_update_phase(state)
 	_update_log(state)
 	_update_penalty_box(state)
+	_update_decision_banner(state)
+	if _undo_btn:
+		_undo_btn.disabled = not bool(state.get("can_undo", false))
 
 
 func _update_scoreboard(state: Dictionary) -> void:
-	var scores: Dictionary = state.get("scores", {})
-	var home_name := ""
-	var visitor_name := ""
-	var home_score := 0
-	var visitor_score := 0
-
 	var ht: Dictionary = state.get("home_team", {})
 	var vt: Dictionary = state.get("visitor_team", {})
-	home_name = ht.get("name", "Home")
-	visitor_name = vt.get("name", "Visitor")
-
-	for team_name in scores:
-		if team_name == home_name:
-			home_score = scores[team_name]
-		else:
-			visitor_score = scores[team_name]
-
-	var period: int = state.get("period", 1)
-	var time_rem: int = state.get("time_remaining", 20)
+	var home_name: String = ht.get("name", "Home")
+	var visitor_name: String = vt.get("name", "Visitor")
+	var home_score: int = int(ht.get("score", 0))
+	var visitor_score: int = int(vt.get("score", 0))
+	var period: int = int(state.get("period", 1))
+	var time_rem: int = int(state.get("time_remaining", 20))
+	var ball_info: Dictionary = state.get("ball", {})
+	var bstate: String = str(ball_info.get("state", "not_in_play")).to_upper()
 
 	if _scoreboard_label:
-		_scoreboard_label.text = "%s  %d  —  %d  %s\nPeriod %d  |  %d:00" % [
-			home_name, home_score, visitor_score, visitor_name, period, time_rem
+		_scoreboard_label.text = "%s  %d  —  %d  %s\nPeriod %d  |  %d:00  |  Ball: %s" % [
+			home_name, home_score, visitor_score, visitor_name, period, time_rem, bstate
 		]
 
 
 func _update_phase(state: Dictionary) -> void:
 	if _phase_label == null:
 		return
-	var phase: String = state.get("phase", "setup")
-	var turn: int = state.get("turn", 0)
+	var phase: String = str(state.get("phase", "setup"))
+	var turn: int = int(state.get("turn", 0))
 	var init_sector = state.get("initiative_sector")
 	var sector_str := ""
-	if init_sector != null and init_sector is int and init_sector >= 0:
+	if init_sector != null and init_sector is int and init_sector >= 0 and init_sector < 12:
 		var names := ["A","B","C","D","E","F","G","H","I","J","K","L"]
-		if init_sector < names.size():
-			sector_str = "  (Sector %s)" % names[init_sector]
-	_phase_label.text = "Turn %d  |  Phase: %s%s" % [turn, phase.to_upper(), sector_str]
-
+		sector_str = " (Sec %s)" % names[init_sector]
+	_phase_label.text = "Turn %d  |  %s%s" % [turn, phase.to_upper(), sector_str]
 	if state.get("game_over", false):
-		_phase_label.text += "\n🏁 GAME OVER"
+		_phase_label.text += "  —  GAME OVER (%s)" % str(state.get("winner", "Draw"))
+
+
+func _update_decision_banner(state: Dictionary) -> void:
+	var pending = state.get("pending_decision", null)
+	if pending == null or typeof(pending) != TYPE_DICTIONARY:
+		_decision_panel.visible = false
+		return
+	_decision_panel.visible = true
+	var dtype := str(pending.get("type", ""))
+	var fig := str(pending.get("figure", ""))
+	if dtype == "movement":
+		var n_opts: int = (pending.get("options", []) as Array).size()
+		_decision_label.text = "Your Move: %s — click one of %d highlighted track squares" % [fig, n_opts]
+		_shoot_btn.visible = false
+		_hold_btn.visible = false
+		_skip_move_btn.visible = true
+	elif dtype == "scoring":
+		var tgt := int(pending.get("target", 7))
+		_decision_label.text = "Scoring Chance: %s (need 2d6 <= %d)" % [fig, tgt]
+		_shoot_btn.visible = true
+		_hold_btn.visible = true
+		_skip_move_btn.visible = false
+
+
+func set_selected_figure(fig: Dictionary) -> void:
+	if _inspector_label == null:
+		return
+	_inspector_label.text = (
+		"%s (%s, %s)\nSPD %d  |  SKL %d  |  COM %d  |  TGH %d\nStatus: %s%s  |  Endurance: %d/%d"
+		% [
+			str(fig.get("name", "?")),
+			str(fig.get("team", "?")).to_upper(),
+			str(fig.get("type", "?")),
+			int(fig.get("speed", 0)),
+			int(fig.get("skill", 0)),
+			int(fig.get("combat", 0)),
+			int(fig.get("toughness", 0)),
+			str(fig.get("status", "standing")),
+			" [BALL]" if bool(fig.get("has_ball", false)) else "",
+			int(fig.get("endurance_used", 0)),
+			int(fig.get("max_endurance", 10)),
+		]
+	)
 
 
 func _update_log(state: Dictionary) -> void:
@@ -172,60 +297,66 @@ func _update_log(state: Dictionary) -> void:
 	var log_lines: Array = state.get("log", [])
 	_log_box.clear()
 	for line in log_lines:
-		var s: String = str(line)
-		if "Goal!" in s or "GOAL" in s:
-			_log_box.append_text("[color=#ffcc00]%s[/color]\n" % s)
-		elif "Brawl" in s or "Swoop" in s or "Combat" in s:
-			_log_box.append_text("[color=#ff6666]%s[/color]\n" % s)
-		elif "Cannon" in s or "fired" in s:
-			_log_box.append_text("[color=#ff8833]%s[/color]\n" % s)
-		elif "Penalty" in s:
-			_log_box.append_text("[color=#ff4444]%s[/color]\n" % s)
+		var raw: String = str(line)
+		var safe := _escape_bbcode(raw)
+		if "GOAL!" in raw or "Goal!" in raw:
+			_log_box.append_text("[color=#ffcc00]%s[/color]\n" % safe)
+		elif "Brawl" in raw or "Swoop" in raw or "Assault" in raw or "Man-to-man" in raw:
+			_log_box.append_text("[color=#ff7777]%s[/color]\n" % safe)
+		elif "Cannon" in raw:
+			_log_box.append_text("[color=#ff9944]%s[/color]\n" % safe)
+		elif "penalty" in raw.to_lower() or "EJECTED" in raw:
+			_log_box.append_text("[color=#ff4444]%s[/color]\n" % safe)
 		else:
-			_log_box.append_text("%s\n" % s)
+			_log_box.append_text("%s\n" % safe)
 
 
 func _update_penalty_box(state: Dictionary) -> void:
-	if _penalty_panel == null:
+	if _penalty_list == null:
 		return
-	# Clear old entries.
-	for child in _penalty_panel.get_children():
+	for child in _penalty_list.get_children():
 		child.queue_free()
 
 	var pbox: Dictionary = state.get("penalty_box", {})
+	var any_shown := false
 	for side in ["home", "visitor"]:
 		var figures: Array = pbox.get(side, [])
-		if figures.size() == 0:
+		if figures.is_empty():
 			continue
+		any_shown = true
 		var header := Label.new()
 		header.text = side.to_upper()
-		header.add_theme_font_size_override("font_size", 15)
+		header.add_theme_font_size_override("font_size", 14)
 		header.add_theme_color_override("font_color", HOME_COLOR if side == "home" else VISITOR_COLOR)
-		_penalty_panel.add_child(header)
+		_penalty_list.add_child(header)
 		for fig in figures:
 			var entry := Label.new()
-			entry.text = "  %s (%s)" % [fig.get("name", "?"), fig.get("type", "?")]
+			entry.text = "  %s (%d:00)" % [str(fig.get("name", "?")), int(fig.get("penalty_time", 0))]
 			entry.add_theme_font_size_override("font_size", 13)
 			entry.add_theme_color_override("font_color", TEXT_COLOR)
-			_penalty_panel.add_child(entry)
+			_penalty_list.add_child(entry)
+
+	if not any_shown:
+		var empty_lbl := Label.new()
+		empty_lbl.text = "None"
+		empty_lbl.add_theme_font_size_override("font_size", 13)
+		empty_lbl.add_theme_color_override("font_color", Color(0.6, 0.6, 0.68))
+		_penalty_list.add_child(empty_lbl)
 
 
 func set_auto_play(enabled: bool) -> void:
-	if _auto_indicator:
-		_auto_indicator.text = "▶ AUTO" if enabled else ""
+	if _auto_btn:
+		_auto_btn.text = "Auto: ON" if enabled else "Auto: OFF"
 
 
 func set_bridge_status(connected: bool, error_msg: String = "") -> void:
 	if _bridge_status_label == null:
 		return
-	if connected:
+	if connected and error_msg == "":
 		_bridge_status_label.text = ""
 	elif error_msg != "":
-		_bridge_status_label.text = "⚠ " + error_msg
-		_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.3, 0.3))
-	else:
-		_bridge_status_label.text = "⏳ Connecting to Python engine..."
-		_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.7, 0.2))
+		_bridge_status_label.text = "Bridge Error: " + error_msg
+		_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.35, 0.35))
 
 
 func _on_bridge_error(message: String) -> void:
@@ -237,18 +368,35 @@ func _on_engine_ready() -> void:
 
 
 func _on_engine_status(message: String) -> void:
-	if _bridge_status_label == null:
-		return
-	_bridge_status_label.text = "⏳ " + message
-	_bridge_status_label.add_theme_color_override("font_color", Color(1.0, 0.7, 0.2))
+	if _bridge_status_label and not GameBridge.is_ready:
+		_bridge_status_label.text = message
 
 
-# ── helpers ──────────────────────────────────────────────────────────
+static func _escape_bbcode(text: String) -> String:
+	return text.replace("[", "[lb]")
 
-func _make_panel(pos: Vector2, size: Vector2) -> PanelContainer:
+
+func _make_btn(label_text: String, callback: Callable) -> Button:
+	var btn := Button.new()
+	btn.text = label_text
+	btn.add_theme_font_size_override("font_size", 13)
+	btn.pressed.connect(callback)
+	return btn
+
+
+func _make_anchored_panel(
+	al: float, at: float, ar: float, ab: float,
+	ol: float, ot: float, oright: float, ob: float
+) -> PanelContainer:
 	var panel := PanelContainer.new()
-	panel.position = pos
-	panel.size = size
+	panel.anchor_left = al
+	panel.anchor_top = at
+	panel.anchor_right = ar
+	panel.anchor_bottom = ab
+	panel.offset_left = ol
+	panel.offset_top = ot
+	panel.offset_right = oright
+	panel.offset_bottom = ob
 	var style := StyleBoxFlat.new()
 	style.bg_color = PANEL_BG
 	style.corner_radius_top_left = 8
@@ -256,10 +404,11 @@ func _make_panel(pos: Vector2, size: Vector2) -> PanelContainer:
 	style.corner_radius_bottom_left = 8
 	style.corner_radius_bottom_right = 8
 	style.border_width_top = 1
-	style.border_color = Color(1, 1, 1, 0.1)
+	style.border_color = Color(1, 1, 1, 0.12)
 	style.content_margin_left = 12
 	style.content_margin_right = 12
 	style.content_margin_top = 8
 	style.content_margin_bottom = 8
 	panel.add_theme_stylebox_override("panel", style)
+	_root.add_child(panel)
 	return panel
