@@ -250,7 +250,11 @@ class Tier4App:
                 self._sync_pending_prompt()
             return
         if ctrl and event.key == pygame.K_e:
-            self.export_log()
+            if mods & pygame.KMOD_SHIFT:
+                paths = self.game.export_match_stats()
+                self.control_bar.set_interaction(f"Exported player stats CSV: {paths['csv']}")
+            else:
+                self.export_log()
             return
         if ctrl and event.key == pygame.K_s:
             saved = self.game.save_json(QUICKSAVE_PATH)

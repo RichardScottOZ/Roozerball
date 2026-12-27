@@ -73,6 +73,7 @@ from roozerball.engine.persistence import (
     classify_message_event,
     compute_match_stats,
     export_match_log,
+    export_match_stats,
     format_match_log,
     game_to_dict,
     load_game_json,
@@ -159,6 +160,7 @@ class Game:
         self._redo_stack: List[Dict[str, Any]] = []
         self.events: List[GameEvent] = []
         self._stats_counters: Dict[str, int] = {}
+        self._figure_stats: Dict[str, Dict[str, Any]] = {}
         self.board = Board()
         self.ball = Ball()
         self.penalties = PenaltySystem()
@@ -225,11 +227,58 @@ class Game:
         self.log.clear()
         self.events.clear()
         self._stats_counters.clear()
+        self.init_figure_stats()
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.pending_decision = None
         self._interactive_cursor = None
         self._log("Match ready.")
+
+    @staticmethod
+    def _fig_stat_key(figure: Any) -> str:
+        side = figure.team.value if getattr(figure, "team", None) is not None else "unknown"
+        return f"{side}:{figure.name}"
+
+    def init_figure_stats(self) -> None:
+        """Initialise per-player starter/sub & box-score tracking for current rosters."""
+        self._figure_stats = {}
+        for team in self.teams:
+            starters = {id(f) for f in team.active_figures}
+            for fig in team.roster:
+                self._figure_stats[self._fig_stat_key(fig)] = {
+                    "started": id(fig) in starters,
+                    "minutes": 0,
+                    "sub_ins": 0,
+                    "rests": 0,
+                    "goals": 0,
+                    "shots": 0,
+                    "catches": 0,
+                    "handoffs": 0,
+                    "swoops": 0,
+                    "penalties": 0,
+                    "pim": 0,
+                }
+
+    def _bump_fig_stat(self, figure: Any, key: str, delta: int = 1) -> None:
+        fk = self._fig_stat_key(figure)
+        entry = self._figure_stats.get(fk)
+        if entry is None:
+            team = self.team_for_side(figure.team) if getattr(figure, "team", None) is not None else None
+            entry = {
+                "started": bool(team and figure in team.active_figures),
+                "minutes": 0,
+                "sub_ins": 0,
+                "rests": 0,
+                "goals": 0,
+                "shots": 0,
+                "catches": 0,
+                "handoffs": 0,
+                "swoops": 0,
+                "penalties": 0,
+                "pim": 0,
+            }
+            self._figure_stats[fk] = entry
+        entry[key] = int(entry.get(key, 0)) + delta
 
     def _push_undo_snapshot(self) -> None:
         if not self.undo_enabled:
@@ -291,8 +340,12 @@ class Game:
         return format_match_log(self)
 
     def export_match_log(self, directory: Optional[str | Path] = None) -> Path:
-        """Export full match log (.txt + .json on desktop, or browser download on web)."""
+        """Export full match log (.txt + .json + .csv on desktop, or browser download on web)."""
         return export_match_log(self, directory=directory)
+
+    def export_match_stats(self, directory: Optional[str | Path] = None) -> Dict[str, Path]:
+        """Export standalone per-team and per-player match stats (.json + .csv)."""
+        return export_match_stats(self, directory=directory)
 
     def _bump_stat(self, key: str, delta: int = 1) -> None:
         self._stats_counters[key] = self._stats_counters.get(key, 0) + delta
@@ -362,6 +415,8 @@ class Game:
         self.turn_penalties = []
 
         for figure in self.all_figures(include_benched=True):
+            if figure.is_on_field:
+                self._bump_fig_stat(figure, "minutes", tick)
             figure.reset_turn()
             for _ in range(tick):
                 figure.advance_timers()
@@ -853,6 +908,7 @@ class Game:
                                     participant.endurance_used += 1
                                     participant.update_fatigue()
                         self._bump_stat(f"swoops_{figure.team.value}")
+                        self._bump_fig_stat(figure, "swoops")
                         swooped_squares.add(id(target_sq))  # G40: one swoop per square per turn
                         messages.extend(outcome.messages)
                         messages.extend(self._apply_outcome_injuries(outcome))
@@ -1043,6 +1099,7 @@ class Game:
 
             figure.has_scored_attempt = True
             self._bump_stat(f"shots_{figure.team.value}")
+            self._bump_fig_stat(figure, "shots")
             messages.append(
                 f"--- Scoring attempt: {figure.name} ({figure.team.value}) "
                 f"in goal sector (distance: {distance}, defenders blocking: {standing_opponents}) ---"
@@ -1075,6 +1132,7 @@ class Game:
             negated, negation_message = check_scoring_penalties(offense_penalties)
             if scoring_attempt.success and not negated:
                 self.team_for_side(figure.team).add_score(1)
+                self._bump_fig_stat(figure, "goals")
                 h = self.home_team.score
                 v = self.visitor_team.score
                 messages.append(
@@ -1321,6 +1379,7 @@ class Game:
                 team.active_figures.append(substitute)
                 if self._place_at_entry(substitute):
                     substitute.is_on_field = True
+                    self._bump_fig_stat(substitute, "sub_ins")
                     messages.append(f"{substitute.name} comes on for {figure.name}.")
                 else:
                     substitute.is_on_field = False  # waits for space; returns via T1
@@ -1341,6 +1400,8 @@ class Game:
                     continue
                 self._remove_from_board(figure)
                 team.substitute(figure, substitute)
+                self._bump_fig_stat(figure, "rests")
+                self._bump_fig_stat(substitute, "sub_ins")
                 if reason == "tired":
                     figure.rest_time = max(figure.rest_time, self._roll_rest_minutes())
                 figure.rest()
@@ -1380,6 +1441,8 @@ class Game:
                     continue
                 self._remove_from_board(lowest)
                 team.substitute(lowest, star)
+                self._bump_fig_stat(lowest, "rests")
+                self._bump_fig_stat(star, "sub_ins")
                 if lowest.endurance_used > 0:
                     lowest.rest()
                 if not self.board.place_figure(
@@ -1488,6 +1551,8 @@ class Game:
                         opposing_nearby=opposing_nearby,
                         temp_catcher_penalty=temp_pen,
                     )
+                    if result.success:
+                        self._bump_fig_stat(catcher, "catches")
                     messages.append(f"{catcher.name}: {result.message}")
                     if result.injury_result is not None:
                         messages.extend(self._apply_injury_result(catcher, result.injury_result))
@@ -1678,6 +1743,7 @@ class Game:
                     figure.has_ball = False
                     best_receiver.has_ball = True
                     self.ball.carrier = best_receiver
+                    self._bump_fig_stat(figure, "handoffs")
                     return [
                         f"{figure.name} last-second hand-off to {best_receiver.name} "
                         f"({result.roll} vs {result.target})."
@@ -1702,6 +1768,9 @@ class Game:
         event.minutes = self.effective_penalty_minutes(event.minutes)
         self.turn_penalties.append(event)
         message = self.penalties.enforce_penalty(event)
+        if event.detected:
+            self._bump_fig_stat(figure, "penalties", 1)
+            self._bump_fig_stat(figure, "pim", event.minutes)
         # A penalised ball carrier must give up the ball before leaving the
         # track, otherwise the ball stays attached to an off-board figure.
         if figure.has_ball:
@@ -2024,6 +2093,7 @@ class Game:
             carrier.has_ball = False
             best_target.has_ball = True
             self.ball.carrier = best_target
+            self._bump_fig_stat(carrier, "handoffs")
             target_sq = self.board.find_square_of_figure(best_target)
             if target_sq is not None:
                 self.ball.sector_index = target_sq.sector_index
@@ -2043,6 +2113,7 @@ class Game:
             carrier.has_ball = False
             best_target.has_ball = True
             self.ball.carrier = best_target
+            self._bump_fig_stat(carrier, "handoffs")
             target_sq = self.board.find_square_of_figure(best_target)
             if target_sq is not None:
                 self.ball.sector_index = target_sq.sector_index
@@ -2284,6 +2355,7 @@ class Game:
         success, roll = self.ball.attempt_pickup(figure)
         figure.has_acted = True
         if success:
+            self._bump_fig_stat(figure, "catches")
             self.ball.sector_index = square.sector_index
             self.ball.ring = square.ring
             self.ball.position = square.position

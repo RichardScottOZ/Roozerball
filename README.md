@@ -98,9 +98,14 @@ python -m pygbag --build .    # Builds static web bundle in build/web/
 ### 10-Team League & Playoff Season Mode (v0.7)
 
 ```bash
-python -m roozerball --season                        # Interactive round-by-round season
-python -m roozerball.season_cli --sim-all --seed 42  # Auto-simulate season, playoffs & progression
+python -m roozerball --season                        # Interactive round-by-round season (press E anytime to export)
+python -m roozerball.season_cli --sim-all --seed 42  # Simulate full 10-team season, playoffs & export team/player stats
 ```
+Exports four files into `logs/`:
+- `roozerball_league_s1_<timestamp>.txt` — Standings, team tactical/rotation summary, league leaders, and **team-by-team 20-player Starter vs. Sub minutes & H13 rating progression**
+- `roozerball_league_s1_<timestamp>.json` — Full structured league, fixture, team, and player stats
+- `roozerball_league_s1_<timestamp>_teams.csv` — Team-level standings & rotation metrics
+- `roozerball_league_s1_<timestamp>_players.csv` — All 200 league players (role, ratings, minutes, sub-ins, rests, goals, shots, catches, swoops, PIM, H13 upgrades)
 
 ### Headless AI Match Simulator & Balance Harness (v0.3)
 
@@ -170,7 +175,8 @@ The Pygame window opens at 1500 × 900 px with all Tier 3 features plus procedur
 | `M` | Mute / Unmute procedural audio |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
 | `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
-| `Ctrl+E` | Export full uncut Match Log (`.txt` + `.json` in `logs/`, or browser download) |
+| `Ctrl+E` | Export full uncut Match Log + 20-player Starter/Sub Box Score (`.txt`, `.json`, `_players.csv` in `logs/`, or browser download) |
+| `Ctrl+Shift+E` | Export standalone Match Stats (`.json` + `_players.csv`, downloads CSV in browser) |
 | `F` | Follow ball carrier (camera) |
 | `R` | Reset camera |
 | `I` | Toggle isometric perspective |
@@ -197,7 +203,8 @@ The Pygame window opens at 1500 × 900 px with all Tier 2 features plus scene-gr
 | `M` | Mute / Unmute procedural audio |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
 | `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
-| `Ctrl+E` | Export full uncut Match Log (`.txt` + `.json` in `logs/`, or browser download) |
+| `Ctrl+E` | Export full uncut Match Log + 20-player Starter/Sub Box Score (`.txt`, `.json`, `_players.csv` in `logs/`, or browser download) |
+| `Ctrl+Shift+E` | Export standalone Match Stats (`.json` + `_players.csv`, downloads CSV in browser) |
 | `F` | Follow ball carrier (camera) |
 | `R` | Reset camera |
 | `I` | Toggle isometric perspective |

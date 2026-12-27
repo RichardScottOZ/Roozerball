@@ -8,9 +8,22 @@ Usage::
 from __future__ import annotations
 
 import argparse
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from roozerball.league import DEFAULT_LEAGUE_TEAMS, LeagueManager
+
+
+def _print_and_export(league: LeagueManager, out_dir: str, do_export: bool) -> None:
+    prog = league.apply_offseason_progression()
+    if prog:
+        print(f"Off-season H13 stat progressions awarded: {len(prog)}")
+    if do_export:
+        paths = league.export_league_stats(directory=out_dir)
+        print("\nExported full league & team-by-team player stats:")
+        print(f"  Report (.txt)      : {paths['txt']}")
+        print(f"  JSON   (.json)     : {paths['json']}")
+        print(f"  Teams  (.csv)      : {paths['teams_csv']}")
+        print(f"  Players (.csv)     : {paths['players_csv']}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -21,7 +34,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--sim-all",
         action="store_true",
-        help="Simulate the full regular season, playoffs, and off-season progression non-interactively",
+        help="Simulate the full regular season, playoffs, off-season progression, and export full stats",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default="logs",
+        help="Directory to write exported league stats (.txt, .json, _teams.csv, _players.csv)",
+    )
+    parser.add_argument(
+        "--no-export",
+        action="store_true",
+        help="Skip writing league stats export files to disk",
     )
     args = parser.parse_args(argv)
 
@@ -41,9 +64,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             label = "Grand Final" if m.stage == "grand_final" else "Semifinal"
             print(f"  {label}: {m.home_name} {m.home_score} - {m.visitor_score} {m.visitor_name}{ot}")
         print(f"\nChampion: {league.champion}")
-        prog = league.season.apply_stat_progression()
-        if prog:
-            print(f"Off-season stat progressions awarded: {len(prog)}")
+        _print_and_export(league, args.out_dir, not args.no_export)
         return 0
 
     # Interactive terminal season loop
@@ -51,11 +72,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     while league.current_round < len(league.schedule):
         print("\n" + league.format_standings())
         try:
-            cmd = input("\nPress [Enter] to play next round, [A] to sim remaining season, or [Q] to quit: ").strip().lower()
+            cmd = input(
+                "\nPress [Enter] to play next round, [A] to sim remaining season, [E] to export stats now, or [Q] to quit: "
+            ).strip().lower()
         except EOFError:
             cmd = "a"
         if cmd == "q":
             return 0
+        if cmd == "e":
+            paths = league.export_league_stats(directory=args.out_dir)
+            print(f"  Exported current league report to {paths['txt']}")
+            continue
         if cmd == "a":
             league.play_full_regular_season()
             break
@@ -70,6 +97,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         label = "Grand Final" if m.stage == "grand_final" else "Semifinal"
         print(f"  {label}: {m.home_name} {m.home_score} - {m.visitor_score} {m.visitor_name}{ot}")
     print(f"\nSeason {league.season.season_number} Champion: {league.champion}!")
+    _print_and_export(league, args.out_dir, not args.no_export)
     return 0
 
 

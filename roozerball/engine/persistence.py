@@ -1,13 +1,14 @@
 """Serialisation, save/load, undo/redo, structured events, and match analytics (v0.4+)."""
 from __future__ import annotations
 
+import csv
 import datetime
 import json
 import re
 import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING
 
 from roozerball.engine import rng
 from roozerball.engine.constants import (
@@ -349,6 +350,9 @@ def game_to_dict(game: "Game", *, include_rng: bool = True) -> Dict[str, Any]:
         "log": list(game.log),
         "events": [e.to_dict() for e in getattr(game, "events", [])],
         "stats_counters": dict(getattr(game, "_stats_counters", {})),
+        "figure_stats": {
+            k: dict(v) for k, v in getattr(game, "_figure_stats", {}).items()
+        },
     }
     if include_rng:
         payload["rng_state"] = _tuple_to_list(rng.get_state())
@@ -457,6 +461,8 @@ def restore_game_from_dict(game: "Game", data: Dict[str, Any]) -> "Game":
     game.log = list(data.get("log", []))
     game.events = [GameEvent(**e) for e in data.get("events", [])]
     game._stats_counters = dict(data.get("stats_counters", {}))
+    if "figure_stats" in data:
+        game._figure_stats = {k: dict(v) for k, v in data["figure_stats"].items()}
     game.turn_penalties = []
 
     if "rng_state" in data and data["rng_state"] is not None:
@@ -486,8 +492,84 @@ def load_game_json(path: str | Path) -> "Game":
 # Post-match statistics summary
 # ---------------------------------------------------------------------------
 
+def _build_team_player_stats(game: "Game", team: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Build per-figure match stat rows (Starters & Subs) and rotation summary for *team*."""
+    fstats = getattr(game, "_figure_stats", {})
+    type_order = {"bruiser": 0, "speeder": 1, "catcher": 2, "biker": 3}
+    rows: List[Dict[str, Any]] = []
+    for fig in team.roster:
+        key = f"{team.side.value}:{fig.name}"
+        rec = fstats.get(key, {})
+        started = bool(rec.get("started", fig in team.active_figures))
+        minutes = int(rec.get("minutes", 0))
+        sub_ins = int(rec.get("sub_ins", 0))
+        appeared = started or minutes > 0 or sub_ins > 0
+        if getattr(fig, "is_ejected", False):
+            end_status = "ejected"
+        elif fig in team.penalty_box:
+            end_status = f"pen({fig.penalty_time}m)"
+        elif fig in team.injured_out or fig.status in (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD):
+            end_status = fig.status.value
+        elif not fig.is_on_field:
+            end_status = f"bench({fig.rest_time}m)" if fig.rest_time > 0 else "bench"
+        else:
+            end_status = fig.status.value
+
+        spd_disp = f"2/{getattr(fig, 'max_bike_speed', 12)}" if getattr(fig, "is_biker", False) else str(fig.base_speed)
+        rows.append({
+            "team": team.name,
+            "name": fig.name,
+            "role": "Starter" if started else "Sub",
+            "started": started,
+            "appeared": appeared,
+            "type": fig.figure_type.value,
+            "rating": fig.overall_rating,
+            "effective_rating": fig.effective_rating,
+            "base_speed": fig.base_speed,
+            "speed_display": spd_disp,
+            "base_skill": fig.base_skill,
+            "base_combat": fig.base_combat,
+            "base_toughness": fig.base_toughness,
+            "minutes": minutes,
+            "sub_ins": sub_ins,
+            "rests": int(rec.get("rests", 0)),
+            "goals": int(rec.get("goals", 0)),
+            "shots": int(rec.get("shots", 0)),
+            "catches": int(rec.get("catches", 0)),
+            "handoffs": int(rec.get("handoffs", 0)),
+            "swoops": int(rec.get("swoops", 0)),
+            "penalties": int(rec.get("penalties", fig.penalty_count)),
+            "pim": int(rec.get("pim", 0)),
+            "injuries": list(getattr(fig, "injuries", [])),
+            "end_status": end_status,
+        })
+
+    rows.sort(
+        key=lambda r: (
+            0 if r["started"] else 1,
+            type_order.get(r["type"], 9),
+            -r["rating"],
+            r["name"],
+        )
+    )
+
+    # Compare Skaters + Catchers (non-bikers, since bikers don't rotate for H3 fatigue)
+    rot_starters = [r for r in rows if r["started"] and r["type"] != "biker"]
+    rot_subs = [r for r in rows if not r["started"] and r["type"] != "biker"]
+    summary = {
+        "starter_avg_rating": round(sum(r["rating"] for r in rot_starters) / max(1, len(rot_starters)), 2),
+        "sub_avg_rating": round(sum(r["rating"] for r in rot_subs) / max(1, len(rot_subs)), 2),
+        "starter_avg_minutes": round(sum(r["minutes"] for r in rot_starters) / max(1, len(rot_starters)), 1),
+        "sub_avg_minutes": round(sum(r["minutes"] for r in rot_subs) / max(1, len(rot_subs)), 1),
+        "subs_used": sum(1 for r in rot_subs if r["appeared"]),
+        "total_sub_ins": sum(r["sub_ins"] for r in rows),
+        "total_rests": sum(r["rests"] for r in rows),
+    }
+    return rows, summary
+
+
 def compute_match_stats(game: "Game") -> Dict[str, Any]:
-    """Build a structured match summary (possession, shots, combat, swoops, steals)."""
+    """Build a structured match summary (team totals + per-player starter/sub box score)."""
     counters = getattr(game, "_stats_counters", {})
 
     def _c(key: str) -> int:
@@ -497,6 +579,9 @@ def compute_match_stats(game: "Game") -> Dict[str, Any]:
     h_goals, v_goals = game.home_team.score, game.visitor_team.score
     h_poss, v_poss = _c("possession_home"), _c("possession_visitor")
     total_poss = max(1, h_poss + v_poss)
+
+    home_players, home_rot = _build_team_player_stats(game, game.home_team)
+    vis_players, vis_rot = _build_team_player_stats(game, game.visitor_team)
 
     return {
         "turn": game.turn_number,
@@ -515,8 +600,10 @@ def compute_match_stats(game: "Game") -> Dict[str, Any]:
             "assaults": _c("assaults_home"),
             "brawls_won": _c("brawls_won_home"),
             "steals": _c("steals_home"),
-            "penalties": sum(f.penalty_count for f in game.home_team.roster),
+            "penalties": sum(p["penalties"] for p in home_players),
+            "pim": sum(p["pim"] for p in home_players),
             "casualties": len(game.home_team.injured_out),
+            "rotation": home_rot,
         },
         "visitor": {
             "name": game.visitor_team.name,
@@ -530,8 +617,14 @@ def compute_match_stats(game: "Game") -> Dict[str, Any]:
             "assaults": _c("assaults_visitor"),
             "brawls_won": _c("brawls_won_visitor"),
             "steals": _c("steals_visitor"),
-            "penalties": sum(f.penalty_count for f in game.visitor_team.roster),
+            "penalties": sum(p["penalties"] for p in vis_players),
+            "pim": sum(p["pim"] for p in vis_players),
             "casualties": len(game.visitor_team.injured_out),
+            "rotation": vis_rot,
+        },
+        "players": {
+            "home": home_players,
+            "visitor": vis_players,
         },
         "total_events": len(getattr(game, "events", [])),
     }
@@ -546,8 +639,31 @@ def _safe_slug(name: str) -> str:
     return slug or "team"
 
 
+def _format_player_box_table(team_info: Dict[str, Any], players: List[Dict[str, Any]]) -> List[str]:
+    rot = team_info.get("rotation", {})
+    out = [
+        f"PLAYER BOX SCORE — {team_info['name']} "
+        f"(Skater/Catcher Starters avg RTG {rot.get('starter_avg_rating', 0)} / {rot.get('starter_avg_minutes', 0)}m "
+        f"vs Subs avg RTG {rot.get('sub_avg_rating', 0)} / {rot.get('sub_avg_minutes', 0)}m, "
+        f"{rot.get('subs_used', 0)} subs used, {rot.get('total_rests', 0)} rests)",
+        "-" * 108,
+        f"  {'Player':<22} {'Role':<7} {'Type':<8} {'RTG':>3} {'SPD/SKL/COM/TGH':<15} "
+        f"{'MIN':>3} {'IN':>2} {'RST':>3} {'G':>2} {'SH':>2} {'CT':>2} {'HO':>2} {'SWP':>3} {'PEN(PIM)':>8}  {'Status'}",
+    ]
+    for p in players:
+        stat_str = f"{p['speed_display']}/{p['base_skill']}/{p['base_combat']}/{p['base_toughness']}"
+        pen_str = f"{p['penalties']}({p['pim']}m)" if p["penalties"] else "0"
+        out.append(
+            f"  {p['name']:<22} {p['role']:<7} {p['type']:<8} {p['rating']:>3} {stat_str:<15} "
+            f"{p['minutes']:>3} {p['sub_ins']:>2} {p['rests']:>3} {p['goals']:>2} {p['shots']:>2} "
+            f"{p['catches']:>2} {p['handoffs']:>2} {p['swoops']:>3} {pen_str:>8}  {p['end_status']}"
+        )
+    out.append("")
+    return out
+
+
 def format_match_log(game: "Game") -> str:
-    """Format the complete, uncut match summary and play-by-play commentary."""
+    """Format the complete, uncut match summary, player box score, and play-by-play commentary."""
     stats = compute_match_stats(game)
     h, v = stats["home"], stats["visitor"]
     status = (
@@ -556,21 +672,27 @@ def format_match_log(game: "Game") -> str:
         else f"IN PROGRESS — Period {stats['period']}, Turn {stats['turn']}, {game.time_remaining}:00"
     )
     lines: List[str] = [
-        "=" * 76,
+        "=" * 108,
         f"ROOZERBALL MATCH LOG: {h['name']} {h['score']} - {v['score']} {v['name']}",
         f"Status : {status}",
-        "=" * 76,
+        "=" * 108,
         "",
         "TEAM STATISTICS",
-        "-" * 76,
+        "-" * 108,
         f"  {h['name']:<22} | Goals: {h['score']:<2} | Shots: {h['shots']:<2} ({h['shot_accuracy_pct']}%) | "
-        f"Poss: {h['possession_pct']}% | Swoops: {h['swoops']} | Assaults: {h['assaults']} | Steals: {h['steals']}",
+        f"Poss: {h['possession_pct']}% | Swoops: {h['swoops']} | Assaults: {h['assaults']} | "
+        f"Steals: {h['steals']} | Pen: {h['penalties']} ({h['pim']}m)",
         f"  {v['name']:<22} | Goals: {v['score']:<2} | Shots: {v['shots']:<2} ({v['shot_accuracy_pct']}%) | "
-        f"Poss: {v['possession_pct']}% | Swoops: {v['swoops']} | Assaults: {v['assaults']} | Steals: {v['steals']}",
+        f"Poss: {v['possession_pct']}% | Swoops: {v['swoops']} | Assaults: {v['assaults']} | "
+        f"Steals: {v['steals']} | Pen: {v['penalties']} ({v['pim']}m)",
         "",
-        f"FULL PLAY-BY-PLAY LOG ({len(game.log)} entries)",
-        "-" * 76,
     ]
+    lines.extend(_format_player_box_table(h, stats["players"]["home"]))
+    lines.extend(_format_player_box_table(v, stats["players"]["visitor"]))
+    lines.extend([
+        f"FULL PLAY-BY-PLAY LOG ({len(game.log)} entries)",
+        "-" * 108,
+    ])
     lines.extend(game.log)
     lines.append("")
     return "\n".join(lines)
@@ -598,11 +720,56 @@ def _trigger_browser_download(file_path: Path, download_name: str) -> bool:
         return False
 
 
+def _write_players_csv(csv_path: Path, player_rows: List[Dict[str, Any]]) -> Path:
+    fieldnames = [
+        "team", "name", "role", "type", "rating",
+        "speed_display", "base_skill", "base_combat", "base_toughness",
+        "appeared", "minutes", "sub_ins", "rests",
+        "goals", "shots", "catches", "handoffs", "swoops",
+        "penalties", "pim", "end_status",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for row in player_rows:
+            writer.writerow(row)
+    return csv_path
+
+
+def export_match_stats(
+    game: "Game",
+    directory: Optional[str | Path] = None,
+) -> Dict[str, Path]:
+    """Export standalone per-team and per-player match stats (.json + .csv)."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    h_slug = _safe_slug(game.home_team.name)
+    v_slug = _safe_slug(game.visitor_team.name)
+    stem = f"roozerball_stats_{stamp}_{h_slug}_vs_{v_slug}"
+
+    if directory is not None:
+        out_dir = Path(directory)
+    elif sys.platform == "emscripten":
+        out_dir = Path("/tmp/roozerball_logs")
+    else:
+        out_dir = Path("logs")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stats = compute_match_stats(game)
+    json_path = out_dir / f"{stem}.json"
+    csv_path = out_dir / f"{stem}_players.csv"
+
+    json_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    all_players = list(stats["players"]["home"]) + list(stats["players"]["visitor"])
+    _write_players_csv(csv_path, all_players)
+    _trigger_browser_download(csv_path, csv_path.name)
+    return {"json": json_path, "csv": csv_path}
+
+
 def export_match_log(
     game: "Game",
     directory: Optional[str | Path] = None,
 ) -> Path:
-    """Write the complete match log (.txt + .json) to disk, and trigger download on web."""
+    """Write the complete match log + player box score (.txt, .json, and _players.csv) to disk."""
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     h_slug = _safe_slug(game.home_team.name)
     v_slug = _safe_slug(game.visitor_team.name)
@@ -618,13 +785,16 @@ def export_match_log(
     out_dir.mkdir(parents=True, exist_ok=True)
     txt_path = out_dir / f"{stem}.txt"
     json_path = out_dir / f"{stem}.json"
+    csv_path = out_dir / f"{stem}_players.csv"
 
+    stats = compute_match_stats(game)
     txt_path.write_text(format_match_log(game), encoding="utf-8")
     payload = {
-        "match_stats": compute_match_stats(game),
+        "match_stats": stats,
         "state": game_to_dict(game, include_rng=False),
     }
     json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _write_players_csv(csv_path, list(stats["players"]["home"]) + list(stats["players"]["visitor"]))
 
     _trigger_browser_download(txt_path, txt_path.name)
     return txt_path

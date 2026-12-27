@@ -1,4 +1,5 @@
 """Tests for v0.7 League / Season Mode and zero-asset procedural audio synthesis."""
+import tempfile
 import unittest
 
 from roozerball.audio import SoundManager, generate_pcm_samples
@@ -41,8 +42,22 @@ class LeagueSeasonTests(unittest.TestCase):
         self.assertEqual(len(playoffs), 3)  # 2 semifinals + 1 grand final
         self.assertIn(league.champion, ["Wombats", "Dropbears", "Super-roos", "Platypi"])
 
-        prog = league.season.apply_stat_progression()
+        prog = league.apply_offseason_progression()
         self.assertGreater(len(prog), 0)
+
+        # Verify Starter vs Sub ratings & rotation minutes + full league export (.txt/.json/.csv)
+        for row in table:
+            self.assertGreaterEqual(row["starter_avg_rating"], row["sub_avg_rating"])
+            self.assertGreater(row["starter_mpg"], row["sub_mpg"])
+            self.assertGreater(row["sub_mpg"], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = league.export_league_stats(directory=tmp)
+            for key in ("txt", "json", "teams_csv", "players_csv"):
+                self.assertTrue(paths[key].exists(), f"Missing exported {key}")
+            report_txt = paths["txt"].read_text(encoding="utf-8")
+            self.assertIn("TEAM-BY-TEAM FULL 20-PLAYER ROSTER", report_txt)
+            self.assertIn("WOMBATS", report_txt)
 
 
 if __name__ == "__main__":
