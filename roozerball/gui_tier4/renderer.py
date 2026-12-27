@@ -441,7 +441,7 @@ class BoardRenderer:
         # Center on board
         tx = int(cx - BOARD_CX * z)
         ty = int(cy - BOARD_CY * z)
-        surface.blit(scaled, (tx, ty), special_flags=pygame.BLEND_ADD)
+        surface.blit(scaled, (tx, ty))
 
     # --- Track texture (enhanced with crowd gradient) ---
 
@@ -485,7 +485,6 @@ class BoardRenderer:
                     surface.blit(
                         glow_surf,
                         (icx - glow_r - 2, icy - glow_ry - 2),
-                        special_flags=pygame.BLEND_ADD,
                     )
                 else:
                     glow_surf = pygame.Surface(
@@ -501,7 +500,6 @@ class BoardRenderer:
                     surface.blit(
                         glow_surf,
                         (icx - glow_r - 2, icy - glow_r - 2),
-                        special_flags=pygame.BLEND_ADD,
                     )
             self._circle(surface, LANE_LINE, (icx, icy), floor_inner, 1)
 
@@ -577,7 +575,7 @@ class BoardRenderer:
                             pygame.draw.polygon(
                                 glow_surf, (*glow_color, glow_alpha), int_pts,
                             )
-                            surface.blit(glow_surf, (0, 0), special_flags=pygame.BLEND_ADD)
+                            surface.blit(glow_surf, (0, 0))
 
             # Sector label
             mid_angle = base_start + sector_span / 2
@@ -644,7 +642,6 @@ class BoardRenderer:
             surface.blit(
                 cone_surf,
                 (mid_x - cone_r - 2, mid_y - cone_r - 2),
-                special_flags=pygame.BLEND_ADD,
             )
 
     # --- Ring gradient overlay ---
@@ -682,7 +679,6 @@ class BoardRenderer:
                 surface.blit(
                     grad_surf,
                     (icx - ro - 2, icy - ro_y - 2),
-                    special_flags=pygame.BLEND_ADD,
                 )
             else:
                 grad_surf = pygame.Surface(
@@ -698,7 +694,6 @@ class BoardRenderer:
                 surface.blit(
                     grad_surf,
                     (icx - ro - 2, icy - ro - 2),
-                    special_flags=pygame.BLEND_ADD,
                 )
 
     # --- Lighting (enhanced spotlight with soft edge) ---
@@ -724,7 +719,6 @@ class BoardRenderer:
         surface.blit(
             spotlight,
             (int(sx) - r, int(sy) - r),
-            special_flags=pygame.BLEND_ADD,
         )
 
     # --- Shadows (enhanced with multi-source soft edges) ---
@@ -971,7 +965,6 @@ class BoardRenderer:
                 surface.blit(
                     glow_surf,
                     (draw_x - glow_r - 2, draw_y - glow_r - 2),
-                    special_flags=pygame.BLEND_ADD,
                 )
 
             # Type-specific shape (same as Tier 3)
@@ -1055,7 +1048,6 @@ class BoardRenderer:
                 surface.blit(
                     spec_surf,
                     (spec_x - spec_r - 2, spec_y - spec_r - 2),
-                    special_flags=pygame.BLEND_ADD,
                 )
 
             # Type label
@@ -1086,7 +1078,6 @@ class BoardRenderer:
                         surface.blit(
                             g_surf,
                             (bx + br - bg_r - 2, by + br - bg_r - 2),
-                            special_flags=pygame.BLEND_ADD,
                         )
                     pygame.draw.circle(
                         surface, (255, 125, 28), (bx + br, by + br), br,
@@ -1154,7 +1145,6 @@ class BoardRenderer:
             surface.blit(
                 line_surf,
                 (int(sx) - center, int(sy) - center),
-                special_flags=pygame.BLEND_ADD,
             )
 
     # --- Ball trail (Tier 4: afterimage) ---
@@ -1259,7 +1249,6 @@ class BoardRenderer:
             surface.blit(
                 shimmer_surf,
                 (isx - shimmer_r - 2, isy - shimmer_r - 2),
-                special_flags=pygame.BLEND_ADD,
             )
 
         # Glow ring
@@ -1319,7 +1308,6 @@ class BoardRenderer:
             surface.blit(
                 glow_surf,
                 (isx - r - 4, isy - r - 4),
-                special_flags=pygame.BLEND_ADD,
             )
 
             pygame.draw.circle(
@@ -1382,7 +1370,7 @@ class BoardRenderer:
         box_w = 255
         box_h = lines_count * line_h + pad * 2
         right = 895
-        top = 14
+        top = 64
 
         # Tier 4: Glass-morphism scoreboard box
         box_rect = pygame.Rect(right - box_w, top - pad, box_w + 4, box_h)

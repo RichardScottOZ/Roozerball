@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,9 +49,16 @@ from roozerball.gui_tier4.ui import (
     clear_dice_log,
 )
 
+def _default_quicksave_path() -> Path:
+    try:
+        return Path.home() / ".roozerball" / "quicksave.json"
+    except Exception:
+        return Path("/tmp/roozerball_quicksave.json")
+
+
 MODE_HVH = "Hot-Seat (2P)"
 AI_PRESETS = ("easy:balanced", "normal:balanced", "hard:aggressive")
-QUICKSAVE_PATH = Path.home() / ".roozerball" / "quicksave.json"
+QUICKSAVE_PATH = _default_quicksave_path()
 
 
 class Tier4App:
@@ -58,10 +66,13 @@ class Tier4App:
 
     def __init__(self, game: Optional[Game] = None, quality: str = "high") -> None:
         pygame.init()
-        pygame.display.set_caption(f"{WINDOW_TITLE} (v0.6)")
-        _flags = pygame.RESIZABLE
-        if hasattr(pygame, "SCALED"):
-            _flags |= pygame.SCALED
+        pygame.display.set_caption(f"{WINDOW_TITLE} (v0.7)")
+        if sys.platform == "emscripten":
+            _flags = 0
+        else:
+            _flags = pygame.RESIZABLE
+            if hasattr(pygame, "SCALED"):
+                _flags |= pygame.SCALED
         self.screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT), _flags)
         self.clock = pygame.time.Clock()
         self.running = True
@@ -88,6 +99,7 @@ class Tier4App:
         self._interaction_mode: Optional[str] = None
         self._tow_selected_biker: Optional[Any] = None
         self._prev_figure_positions: Dict[int, Tuple[int, int]] = {}
+        self._game_over_handled: bool = False
 
         # Cached movement options key -> List[(Square, int)]
         self._move_cache_key: Optional[Tuple[int, int, int, int]] = None
@@ -100,6 +112,7 @@ class Tier4App:
             "Next Phase": self.next_phase,
             "Play Turn": self.play_turn,
             "Undo": self.undo_step,
+            "Export Log": self.export_log,
             "Quality": self.cycle_quality,
             "Grab Tow": self._start_tow_attach,
             "Release Tow": self._start_tow_detach,
@@ -233,6 +246,9 @@ class Tier4App:
                 self._invalidate_move_cache()
                 self._sync_pending_prompt()
             return
+        if ctrl and event.key == pygame.K_e:
+            self.export_log()
+            return
         if ctrl and event.key == pygame.K_s:
             saved = self.game.save_json(QUICKSAVE_PATH)
             self.control_bar.set_interaction(f"Saved match to {saved}")
@@ -285,6 +301,7 @@ class Tier4App:
         idx = (modes.index(self.game_mode) + 1) % len(modes) if self.game_mode in modes else 0
         self.game_mode = modes[idx]
         self.game = self._create_game(self.game.home_team.name, self.game.visitor_team.name)
+        self._game_over_handled = False
         self._invalidate_move_cache()
         self._refresh_banner()
 
@@ -301,7 +318,7 @@ class Tier4App:
         ai_name = AI_PRESETS[self.ai_index].split(":")[0].upper()
         q = self.renderer.post_processor.quality.upper()
         self.control_bar.set_interaction(
-            f"{self.game_mode} | AI: {ai_name} [D] | Mode [G] | GFX: {q} [Q] | Save/Load [Ctrl+S/O]"
+            f"{self.game_mode} | AI: {ai_name} [D] | Mode [G] | GFX: {q} [Q] | Log [Ctrl+E]"
         )
 
     # ------------------------------------------------------------------
@@ -374,6 +391,7 @@ class Tier4App:
                 return
             self.game_mode = dialog.result_mode
             self.game = self._create_game(dialog.result_home_name, dialog.result_visitor_name)
+            self._game_over_handled = False
             self.selected_figure = None
             self._prev_figure_positions.clear()
             self._invalidate_move_cache()
@@ -394,6 +412,7 @@ class Tier4App:
                     f.team = TeamSide.HOME
                 self.game.home_team.select_starting_lineup()
                 self.game.setup_match()
+                self._game_over_handled = False
                 self._invalidate_move_cache()
 
     def _sync_pending_prompt(self) -> None:
@@ -428,9 +447,22 @@ class Tier4App:
 
     def undo_step(self) -> None:
         if self.game.undo():
+            self._game_over_handled = self.game.game_over
             self._invalidate_move_cache()
             self._sync_pending_prompt()
             self.control_bar.set_interaction("Undid last phase / move.")
+
+    def export_log(self) -> Optional[Path]:
+        try:
+            out_path = self.game.export_match_log()
+            if sys.platform == "emscripten":
+                self.control_bar.set_interaction(f"Downloading {out_path.name} ({len(self.game.log)} log lines)")
+            else:
+                self.control_bar.set_interaction(f"Exported log: {out_path} ({len(self.game.log)} lines)")
+            return out_path
+        except Exception as exc:
+            self.control_bar.set_interaction(f"Log export error: {exc}")
+            return None
 
     def next_phase(self) -> None:
         if self.game.game_over:
@@ -489,18 +521,26 @@ class Tier4App:
                 break
 
     def _check_game_over(self) -> None:
-        if self.game.game_over:
-            self._show_game_over_if_needed()
+        if self.game.game_over and not self._game_over_handled:
+            self._game_over_handled = True
+            saved_log = self.export_log()
+            self._show_game_over_if_needed(saved_log)
 
-    def _show_game_over_if_needed(self) -> None:
+    def _show_game_over_if_needed(self, saved_log: Optional[Path] = None) -> None:
         stats = self.game.match_stats()
         h, v = stats["home"], stats["visitor"]
+        log_note = ""
+        if saved_log is not None:
+            if sys.platform == "emscripten":
+                log_note = f"\nLog downloaded: {saved_log.name} ({len(self.game.log)} lines)"
+            else:
+                log_note = f"\nLog saved: {saved_log} ({len(self.game.log)} lines)"
         summary = (
             f"Winner: {self.game.match_result()}  ({h['name']} {h['score']} - {v['score']} {v['name']})\n"
             f"Possession: {h['possession_pct']}% vs {v['possession_pct']}%  |  "
             f"Shots (Acc): {h['shots']} ({h['shot_accuracy_pct']}%) vs {v['shots']} ({v['shot_accuracy_pct']}%)\n"
             f"Swoops: {h['swoops']}-{v['swoops']}  |  Assaults: {h['assaults']}-{v['assaults']}  |  "
-            f"Steals: {h['steals']}-{v['steals']}"
+            f"Steals: {h['steals']}-{v['steals']}{log_note}"
         )
         self._active_dialog = MessageDialog("Match Complete — Post-Game Stats", summary)
 

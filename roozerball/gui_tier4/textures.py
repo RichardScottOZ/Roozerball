@@ -295,7 +295,6 @@ class StadiumRenderer:
             surface.blit(
                 highlight_surf,
                 (icx - wall_outer - 2, icy - wall_outer - 2),
-                special_flags=pygame.BLEND_ADD,
             )
 
         # Railing
@@ -352,7 +351,6 @@ class StadiumRenderer:
                 surface.blit(
                     cone_surf,
                     (lx - cone_r - 2, ly - cone_r - 2),
-                    special_flags=pygame.BLEND_ADD,
                 )
 
             # Small bright point

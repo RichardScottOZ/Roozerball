@@ -364,7 +364,6 @@ class ParticleSystem:
                     surface.blit(
                         glow_surf,
                         (ix - size * 2 - 2, iy - size * 2 - 2),
-                        special_flags=pygame.BLEND_ADD,
                     )
 
     def clear(self) -> None:

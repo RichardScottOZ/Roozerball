@@ -72,6 +72,8 @@ from roozerball.engine.persistence import (
     GameEvent,
     classify_message_event,
     compute_match_stats,
+    export_match_log,
+    format_match_log,
     game_to_dict,
     load_game_json,
     restore_game_from_dict,
@@ -89,7 +91,6 @@ PHASE_ORDER = [
     Phase.COMBAT,
     Phase.SCORING,
 ]
-MAX_LOG_ENTRIES = 500
 
 # Statuses that keep a figure out for the rest of the match (D7/D8).
 _PERMANENTLY_OUT = (FigureStatus.UNCONSCIOUS, FigureStatus.DEAD)
@@ -278,6 +279,14 @@ class Game:
 
     def match_stats(self) -> Dict[str, Any]:
         return compute_match_stats(self)
+
+    def format_match_log(self) -> str:
+        """Return the complete uncut match report and play-by-play log."""
+        return format_match_log(self)
+
+    def export_match_log(self, directory: Optional[str | Path] = None) -> Path:
+        """Export full match log (.txt + .json on desktop, or browser download on web)."""
+        return export_match_log(self, directory=directory)
 
     def _bump_stat(self, key: str, delta: int = 1) -> None:
         self._stats_counters[key] = self._stats_counters.get(key, 0) + delta
@@ -1739,13 +1748,9 @@ class Game:
 
     def _log(self, message: str) -> None:
         self.log.append(message)
-        if len(self.log) > MAX_LOG_ENTRIES:
-            self.log = self.log[-MAX_LOG_ENTRIES:]
         ev = classify_message_event(message, self.turn_number, self.current_period, self.current_phase)
         if ev is not None:
             self.events.append(ev)
-            if len(self.events) > MAX_LOG_ENTRIES:
-                self.events = self.events[-MAX_LOG_ENTRIES:]
             if ev.type == "ball_activated" and self.ball.activation_team is not None:
                 self._bump_stat(f"activations_{self.ball.activation_team.value}")
             elif ev.type == "ball_stolen" and self.ball.fielding_team is not None:

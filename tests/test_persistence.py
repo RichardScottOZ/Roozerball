@@ -67,6 +67,27 @@ class PersistenceAndUndoTests(unittest.TestCase):
         self.assertEqual(stats["home"]["score"], game.home_team.score)
         self.assertEqual(stats["visitor"]["score"], game.visitor_team.score)
 
+    def test_full_match_log_has_no_cutoff_and_exports_cleanly(self):
+        """Full match log keeps every line from Turn 1 to Game Over with zero arbitrary cutoffs."""
+        game = Game("Wombats", "Dropbears", seed=11, undo_enabled=False)
+        while not game.game_over:
+            game.play_turn()
+
+        self.assertGreater(len(game.log), 600)
+        self.assertEqual(game.log[0], "Match ready.")
+        self.assertIn("Turn 1 begins.", game.log)
+        self.assertTrue(any("Game over" in line for line in game.log[-5:]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_path = game.export_match_log(tmp)
+            self.assertTrue(txt_path.exists())
+            json_path = txt_path.with_suffix(".json")
+            self.assertTrue(json_path.exists())
+            text = txt_path.read_text(encoding="utf-8")
+            self.assertIn("ROOZERBALL MATCH LOG:", text)
+            self.assertIn("Turn 1 begins.", text)
+            self.assertIn(game.log[-1], text)
+
 
 class PendingDecisionStateMachineTests(unittest.TestCase):
     def test_interactive_movement_pauses_and_resumes_via_submit_decision(self):

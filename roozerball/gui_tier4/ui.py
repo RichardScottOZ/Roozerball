@@ -571,19 +571,18 @@ class ControlBar:
         for btn in self.buttons:
             btn.draw(surface)
 
-        # Mode label
+        # Mode / status label
         right_x = self.buttons[-1].rect.right + 16 if self.buttons else 200
         font = _font(FONT_SIZE_LABEL)
-        mode_surf = font.render(self._mode_label, True, TEXT_SECONDARY)
-        surface.blit(mode_surf, (right_x, 20))
-
-        # Interaction label
         if self._interaction_label:
             ilabel = font.render(
-                self._interaction_label[:MAX_ACTION_TEXT_LENGTH],
+                self._interaction_label[:110],
                 True, TEXT_HIGHLIGHT,
             )
-            surface.blit(ilabel, (right_x, 35))
+            surface.blit(ilabel, (right_x, 18))
+        else:
+            mode_surf = font.render(self._mode_label, True, TEXT_SECONDARY)
+            surface.blit(mode_surf, (right_x, 18))
 
     def handle_motion(self, pos: Tuple[int, int]) -> None:
         for btn in self.buttons:
@@ -778,7 +777,7 @@ class TeamGenDialog(DialogBase):
         self.side = side
         self.team_name = name
         self.result_team: Optional[Team] = None
-        self._team = Team(name)
+        self._team = Team(side, name)
         self._team.generate_roster()
 
         self.buttons = [
@@ -799,7 +798,7 @@ class TeamGenDialog(DialogBase):
         ]
 
     def _reroll(self) -> None:
-        self._team = Team(self.team_name)
+        self._team = Team(self.side, self.team_name)
         self._team.generate_roster()
 
     def _accept(self) -> None:

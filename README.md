@@ -1,8 +1,8 @@
 # Roozerball
 
-A fully-implemented Python engine with **four desktop GUIs** and a **Godot 3D front-end** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
+A fully-implemented Python engine (**v0.7.0**) with a **unified Pygame-CE desktop & browser (WebAssembly / `pygbag`) GUI**, a **playable Godot 3D front-end**, **10-team League & Playoff Season Mode**, **procedural PCM audio**, and a **Tkinter fallback** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
 
-The **Godot 3D front-end** (recommended) delivers a true 3D arena experience with a procedurally-generated banked circular track, 3D figure meshes, temperature-based glowing ball, four stadium floodlights with shadows, spectator stands with crowd silhouettes, atmospheric dust particles, multi-camera system (overhead / trackside / goal-cam), and a full HUD overlay — all driven by the Python game engine via a JSON bridge. The **Tier 4 Realistic Graphics GUI** (Pygame), **Tier 3 Enhanced Pygame GUI**, **Tier 2 Pygame GUI**, and the original **Tier 1 Tkinter GUI** remain available as fallbacks.
+The **Godot 3D front-end** delivers an interactive 3D arena experience with batched `MultiMesh` track & crowd geometry, 3D click-to-move/target controls, temperature-based glowing ball, stadium floodlights, multi-camera system (overhead / trackside / goal-cam), and a full HUD overlay — driven by the Python engine over a persistent `--stdio` JSON-lines pipe. The **Unified Pygame-CE GUI** consolidates Low / Medium / High graphics presets, procedural sound effects, two-player Hot-Seat, AI difficulty/profiles, Undo/Redo, JSON Save/Load, full uncut match-log export, and browser play via **`pygbag`**.
 
 ---
 
@@ -35,9 +35,10 @@ All rules from the official Roozerball rulebook are implemented. The full checkl
 
 ## Requirements
 
-- **Python 3.11+** (modern type-hint syntax is used throughout)
-- **Pygame 2.x** — for the Tier 2 GUI (`pip install pygame`)
-- **Tkinter** *(optional)* — included with most Python distributions; only needed for the Tier 1 fallback GUI
+- **Python 3.9+** (Python **3.11 or 3.12** recommended for `pygbag` browser builds)
+- **`pygame-ce >= 2.5`** — for the unified 2D desktop GUI and procedural audio (`pip install -e ".[gui]"`)
+- **`pygbag >= 0.9`** *(optional)* — to run or package the game in a web browser (`pip install -e ".[web]"`)
+- **Tkinter** *(optional)* — included with most Python distributions; zero-dependency fallback GUI (`python -m roozerball --tk`)
 
 ---
 
@@ -48,11 +49,12 @@ git clone https://github.com/RichardScottOZ/Roozerball.git
 cd Roozerball
 
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+source .venv/bin/activate        # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 
 python -m pip install --upgrade pip
-pip install pygame               # Required for the Tier 2 GUI
+pip install -e ".[gui]"          # Or ".[web]" to also include pygbag browser builds
 ```
+*(Note: If switching an existing environment from classic `pygame` to `pygame-ce`, run `pip uninstall -y pygame` first so the shared `pygame` namespace stays clean.)*
 
 ### Tkinter on Linux (Tier 1 fallback only)
 
@@ -73,36 +75,68 @@ Then re-activate the venv and run normally.
 
 ---
 
-## Running the GUI
+## Running the Game
 
-### Godot 3D Front-End (recommended)
+### Unified Desktop Launcher (Pygame-CE + Sound)
+
+```bash
+python -m roozerball                  # High quality preset (default)
+python -m roozerball --quality medium # Medium / Low presets (or press Q in-game)
+python -m roozerball --tk             # Force zero-dependency Tkinter fallback
+```
+
+### Browser / WebAssembly Build (`pygbag`)
+
+Run Roozerball directly inside Chrome, Edge, or Firefox (or build a static bundle in `build/web/` for itch.io / GitHub Pages):
+
+```bash
+pip install -e ".[web]"
+python -m pygbag .            # Starts local web server at http://localhost:8000
+python -m pygbag --build .    # Builds static web bundle in build/web/
+```
+
+### 10-Team League & Playoff Season Mode (v0.7)
+
+```bash
+python -m roozerball --season                        # Interactive round-by-round season
+python -m roozerball.season_cli --sim-all --seed 42  # Auto-simulate season, playoffs & progression
+```
+
+### Headless AI Match Simulator & Balance Harness (v0.3)
+
+```bash
+python -m roozerball.sim --matches 50 --home-ai hard:aggressive --visitor-ai normal:balanced --seed 42
+```
+
+### Godot 3D Front-End (Playable 3D Arena)
 
 **Prerequisites:** [Godot Engine 4.3+](https://godotengine.org/download/) and Python 3.9+.
 
 **Option A — From the Godot editor:**
 
 1. Open the Godot project manager → **Import** → select `godot/project.godot`
-2. Click **Run** (F5) — the editor launches the 3D scene and automatically starts the Python bridge.
+2. Click **Run** (F5) — the editor launches the 3D scene and automatically starts the Python `--stdio` bridge.
 
 **Option B — From the command line:**
 
 ```bash
-# Run the Godot project headless (or use the Godot executable directly)
 cd godot
 godot --path . res://scenes/main.tscn
 ```
 
-The Python bridge (`roozerball/godot_bridge.py`) starts automatically when the Godot scene loads. It communicates with the engine via JSON temp files — no network sockets required.
+The Python bridge (`roozerball/godot_bridge.py --stdio`) communicates over a persistent JSON-lines stdin/stdout pipe and exits cleanly on EOF when Godot closes.
 
-**Keyboard shortcuts:**
-| Key | Action |
+**Godot 3D controls:**
+| Key / Input | Action |
 |---|---|
+| `H` | Toggle **Human vs AI** / **AI vs AI** |
+| Left-click | Select human figure, then click green highlighted move/combat square |
+| `Enter` | Confirm / end current interactive step |
 | `Space` | Advance one phase |
 | `T` | Play a full turn (6 phases) |
 | `A` | Toggle auto-play mode |
-| `1` | Overhead camera |
-| `2` | Trackside camera (auto-orbits, follows ball) |
-| `3` | Goal-cam (behind home goal) |
+| `Ctrl+Z` | Undo last phase / decision |
+| `1` / `2` / `3` | Overhead / Trackside / Goal-cam cameras |
 
 **3D features:**
 - Procedurally-generated circular banked track (12 sectors × 4 rings)
@@ -125,17 +159,24 @@ python -m roozerball.gui_tier4
 
 The Pygame window opens at 1500 × 900 px with all Tier 3 features plus procedural track textures, stadium environment with crowd silhouettes and floodlights, post-processing (bloom, vignette, heat distortion), screen shake on impacts, motion blur afterimages, metallic ball with specular highlights and trail, atmospheric dust motes, and glass-morphism UI.
 
-**Keyboard shortcuts:**
+**Pygame-CE Keyboard shortcuts:**
 | Key | Action |
 |---|---|
 | `N` | Next Phase |
 | `P` | Play Turn |
+| `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
+| `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
+| `Q` | Cycle Graphics Quality (`Low` / `Medium` / `High`) |
+| `M` | Mute / Unmute procedural audio |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
+| `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
+| `Ctrl+E` | Export full uncut Match Log (`.txt` + `.json` in `logs/`, or browser download) |
 | `F` | Follow ball carrier (camera) |
 | `R` | Reset camera |
 | `I` | Toggle isometric perspective |
-| `Esc` | Cancel current interaction / skip movement |
+| `Esc` | Cancel current interaction / hold position |
 | Mouse wheel | Zoom in / out |
-| Right-click drag | Pan the board |
+| Middle / Right-click drag | Pan the board |
 
 ### Tier 3 — Enhanced Pygame
 
@@ -145,17 +186,24 @@ python -m roozerball.gui_tier3
 
 The Pygame window opens at 1500 × 900 px with all Tier 2 features plus scene-graph rendering, radial incline gradients, ball heat shimmer, speed lines, goal-flash overlays, advanced trail particles, and themed rounded UI.
 
-**Keyboard shortcuts:**
+**Pygame-CE Keyboard shortcuts:**
 | Key | Action |
 |---|---|
 | `N` | Next Phase |
 | `P` | Play Turn |
+| `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
+| `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
+| `Q` | Cycle Graphics Quality (`Low` / `Medium` / `High`) |
+| `M` | Mute / Unmute procedural audio |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player move |
+| `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
+| `Ctrl+E` | Export full uncut Match Log (`.txt` + `.json` in `logs/`, or browser download) |
 | `F` | Follow ball carrier (camera) |
 | `R` | Reset camera |
 | `I` | Toggle isometric perspective |
-| `Esc` | Cancel current interaction / skip movement |
+| `Esc` | Cancel current interaction / hold position |
 | Mouse wheel | Zoom in / out |
-| Right-click drag | Pan the board |
+| Middle / Right-click drag | Pan the board |
 
 ### Tier 2 — Pygame (fallback)
 
@@ -321,21 +369,26 @@ For a classic backyard-broadcast feel:
 python -m unittest discover -s tests -q
 ```
 
-The test suite covers all engine modules (283 tests across 11 files):
+The test suite covers all engine modules, full-match simulations, AI controllers, persistence, audio, league seasons, and the Godot `--stdio` bridge (**330 tests across 16 files**):
 
-| Test file | Module tested | Tests |
-|---|---|---|
-| `test_game.py` | Full game phases (movement, ball, scoring) | 13 |
-| `test_constants.py` | Lookup table helpers | 18 |
-| `test_board.py` | Board, sectors, squares, incline bonuses | 27 |
-| `test_figures.py` | Figure stats, status, capabilities, timers | 36 |
-| `test_dice.py` | All dice functions, injury pairs, cycle chart | 30 |
-| `test_ball.py` | Cannon, fielding, drop, bounce, activation | 33 |
-| `test_combat.py` | Brawl, man-to-man, assault, swoop, modifiers | 22 |
-| `test_scoring.py` | Scoring modifiers, attempt, penalty negation | 19 |
-| `test_penalties.py` | Referee detection, enforcement, composition | 24 |
-| `test_team.py` | Roster generation, lineup, substitution | 21 |
-| `test_season.py` | Season records, playoffs, stat progression | 22 |
+| Test file | Module tested |
+|---|---|
+| `test_game.py` | Full game phases, rules wiring, incline, man-to-man, assaults, penalties |
+| `test_simulation.py` | Seeded determinism, full-match regression invariants, fatigue & subs |
+| `test_controllers.py` | Modular AI difficulties (`Easy`/`Normal`/`Hard`), tactical profiles & `sim` |
+| `test_persistence.py` | JSON save/load, undo/redo, structured `GameEvent`s, uncut match-log export |
+| `test_godot_bridge.py` | Persistent `--stdio` JSON-lines bridge subprocess roundtrips & EOF exit |
+| `test_v07_league_and_audio.py` | 10-team League/Playoffs/progression & 16-bit PCM procedural sound |
+| `test_constants.py` | Lookup table helpers |
+| `test_board.py` | Board, sectors, squares, O(1) figure lookup, incline bonuses |
+| `test_figures.py` | Figure stats, cumulative injury modifiers, non-compounding fatigue |
+| `test_dice.py` | Seeded dice functions, injury pairs, cycle chart |
+| `test_ball.py` | Square-level ball physics, cannon, F1 activation, missed-shot bounces |
+| `test_combat.py` | Brawl, man-to-man, assault, cross-ring swoops, modifiers |
+| `test_scoring.py` | Scoring modifiers, attempt, penalty negation |
+| `test_penalties.py` | Referee detection, enforcement, composition |
+| `test_team.py` | Roster generation, star-vs-sub lineup & rest rotation |
+| `test_season.py` | Season records, playoffs, between-game repairs, stat progression |
 
 ---
 
@@ -426,50 +479,20 @@ For the complete rules, see `docs/Roozerball-rules.pdf`.
 
 ---
 
-## Known Limitations
+## What's Included in v0.2 – v0.7 & Future Ideas
 
-The following are automated or AI-controlled in the current build; manual human-interactive variants are the next major milestone:
+Implemented across **v0.2 – v0.7**:
+- **Full tabletop rule fidelity (v0.2)**: Seeded RNG (`roozerball.engine.rng`), non-compounding fatigue & star/sub rest rotation, square-level ball physics, F1 activation & missed-shot bounces, cross-ring swoops, assaults, man-to-man drift, cannon-track movement, and cumulative shaken/injury modifiers.
+- **Modular AI & Simulator (v0.3)**: `Easy` / `Normal` / `Hard` AI controllers with `aggressive` / `balanced` / `defensive` profiles (`roozerball.engine.controllers`) and `roozerball.sim` CLI harness.
+- **Persistence & Analytics (v0.4)**: JSON save/load, phase-level undo/redo, structured `GameEvent` stream, post-match box-score stats, non-blocking `pending_decision` state machine, and full uncut match-log export (`logs/` on desktop or browser download on web).
+- **Playable Godot 3D (v0.5)**: Persistent `--stdio` JSON-lines bridge, batched `MultiMeshInstance3D` track & crowd rendering, and 3D raycast click-to-play.
+- **Unified Pygame-CE & WebAssembly (v0.6)**: Low/Medium/High quality presets, 2-player Hot-Seat, `pygbag` browser build (`main.py` + `pygbag.ini`), and GitHub Actions CI.
+- **Season Mode & Procedural Audio (v0.7)**: 10-team Aussie League & Playoff manager (`roozerball.league`, `roozerball.season_cli`) and zero-asset 16-bit PCM stereo sound synthesiser (`roozerball.audio`).
 
-- Combat choices (which figure to target, whether to go man-to-man on a marginal result)
-- Tow bar grab/release timing
-- Pack formation decisions
-
-The Computer vs Computer mode is fully playable and a good way to stress-test the rules logic.
-
----
-
-## Future Improvements
-
-### Human-Interactive Play (Next Major Milestone)
-
-- **Click-to-target combat** — let the human player pick which opposing figure to attack, and choose whether to escalate a marginal brawl to man-to-man
-- **Tow bar controls** — grab/release tow bars on demand (click a biker, then click a skater to attach; click again to release)
-- **Pack formation builder** — drag figures into desired formation patterns before movement resolves
-- **Movement confirmation** — preview a move path with distance/cost shown, click to confirm instead of auto-resolving
-- **Scoring shot control** — choose when to attempt a shot vs. continue circling for a better angle
-
-### AI & Strategy
-
-- **Difficulty levels** — Easy / Medium / Hard AI with progressively smarter targeting, positioning, and ball-carrier protection
-- **Configurable AI profiles** — aggressive (more swoops, more fouls), defensive (pack-and-protect, tow-bar heavy), balanced
-- **Replay analysis** — post-match breakdown showing possession time, combat win %, shot accuracy, and per-figure stat lines
-- **Tactical heatmaps** — overlay showing combat frequency, ball-carrier paths, and scoring attempts by sector
-
-### Quality of Life
-
-- **Save / Load** — serialise full game state to JSON for mid-match saves and resume
-- **Undo / Redo** — step backward through phases or entire turns
-- **Speed controls** — adjustable auto-play speed (slow for watching, fast for stress-testing)
-- **Sound effects** — cannon fire, crashes, goals, referee whistles, crowd noise
-- **Hotkeys** — keyboard shortcuts for Next Phase (`N`), Play Turn (`P`), Undo (`Ctrl+Z`)
-- **Configurable window size** — resizable layout that adapts to different screen resolutions
-
-### Multiplayer & Sharing
-
-- **Hot-seat mode** — two human players on the same machine, alternating turns
-- **Network play** — LAN or internet multiplayer with a lightweight lobby
-- **Match replay export** — save a full match replay as a shareable file or animated GIF
-- **Season mode UI** — standings table, playoff bracket, and stat-leader boards for multi-match seasons
+Future ideas for **v0.8+**:
+- **Online multiplayer** — WebSocket / LAN lobby wrapping the JSON decision protocol
+- **Graphical Season Mode screens** — interactive in-canvas standings table, bracket view, and roster editor
+- **Skeletal 3D animations & shaders** — animated skater/motorcycle rigs and weather effects in Godot
 
 ---
 

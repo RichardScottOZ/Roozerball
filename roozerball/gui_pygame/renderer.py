@@ -469,8 +469,7 @@ class BoardRenderer:
             alpha = int(SPOTLIGHT_ALPHA * (i / r))
             pygame.draw.circle(spotlight, (255, 240, 200, alpha),
                                (r, r), i)
-        surface.blit(spotlight, (int(sx) - r, int(sy) - r),
-                     special_flags=pygame.BLEND_ADD)
+        surface.blit(spotlight, (int(sx) - r, int(sy) - r))
 
     # --- Shadows (Tier 2 enhancement) ---
 

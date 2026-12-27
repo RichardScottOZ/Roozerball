@@ -1,7 +1,10 @@
 """Serialisation, save/load, undo/redo, structured events, and match analytics (v0.4+)."""
 from __future__ import annotations
 
+import datetime
 import json
+import re
+import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
@@ -532,3 +535,96 @@ def compute_match_stats(game: "Game") -> Dict[str, Any]:
         },
         "total_events": len(getattr(game, "events", [])),
     }
+
+
+# ---------------------------------------------------------------------------
+# Full Uncut Match Log Formatting & Export (Desktop + Browser/pygbag)
+# ---------------------------------------------------------------------------
+
+def _safe_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_")
+    return slug or "team"
+
+
+def format_match_log(game: "Game") -> str:
+    """Format the complete, uncut match summary and play-by-play commentary."""
+    stats = compute_match_stats(game)
+    h, v = stats["home"], stats["visitor"]
+    status = (
+        f"FINAL — Winner: {stats['winner']}"
+        if stats["game_over"]
+        else f"IN PROGRESS — Period {stats['period']}, Turn {stats['turn']}, {game.time_remaining}:00"
+    )
+    lines: List[str] = [
+        "=" * 76,
+        f"ROOZERBALL MATCH LOG: {h['name']} {h['score']} - {v['score']} {v['name']}",
+        f"Status : {status}",
+        "=" * 76,
+        "",
+        "TEAM STATISTICS",
+        "-" * 76,
+        f"  {h['name']:<22} | Goals: {h['score']:<2} | Shots: {h['shots']:<2} ({h['shot_accuracy_pct']}%) | "
+        f"Poss: {h['possession_pct']}% | Swoops: {h['swoops']} | Assaults: {h['assaults']} | Steals: {h['steals']}",
+        f"  {v['name']:<22} | Goals: {v['score']:<2} | Shots: {v['shots']:<2} ({v['shot_accuracy_pct']}%) | "
+        f"Poss: {v['possession_pct']}% | Swoops: {v['swoops']} | Assaults: {v['assaults']} | Steals: {v['steals']}",
+        "",
+        f"FULL PLAY-BY-PLAY LOG ({len(game.log)} entries)",
+        "-" * 76,
+    ]
+    lines.extend(game.log)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _trigger_browser_download(file_path: Path, download_name: str) -> bool:
+    """Trigger a standard browser file download when running inside pygbag / Emscripten."""
+    if sys.platform != "emscripten":
+        return False
+    try:
+        import platform as _plat  # type: ignore[import-not-found]
+        win = getattr(_plat, "window", None)
+        doc = getattr(_plat, "document", None)
+        if win is None or doc is None:
+            return False
+        blob_url = win.blob(str(file_path))
+        anchor = doc.createElement("a")
+        anchor.href = blob_url
+        anchor.download = download_name
+        doc.body.appendChild(anchor)
+        anchor.click()
+        doc.body.removeChild(anchor)
+        return True
+    except Exception:
+        return False
+
+
+def export_match_log(
+    game: "Game",
+    directory: Optional[str | Path] = None,
+) -> Path:
+    """Write the complete match log (.txt + .json) to disk, and trigger download on web."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    h_slug = _safe_slug(game.home_team.name)
+    v_slug = _safe_slug(game.visitor_team.name)
+    stem = f"roozerball_{stamp}_{h_slug}_vs_{v_slug}"
+
+    if directory is not None:
+        out_dir = Path(directory)
+    elif sys.platform == "emscripten":
+        out_dir = Path("/tmp/roozerball_logs")
+    else:
+        out_dir = Path("logs")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    txt_path = out_dir / f"{stem}.txt"
+    json_path = out_dir / f"{stem}.json"
+
+    txt_path.write_text(format_match_log(game), encoding="utf-8")
+    payload = {
+        "match_stats": compute_match_stats(game),
+        "state": game_to_dict(game, include_rng=False),
+    }
+    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    _trigger_browser_download(txt_path, txt_path.name)
+    return txt_path

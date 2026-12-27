@@ -1,12 +1,16 @@
-"""Browser / WebAssembly entry point for ``pygbag .`` (v0.6+)."""
+# /// script
+# dependencies = [
+#   "pygame-ce",
+# ]
+# ///
 import asyncio
-from roozerball.gui_tier4.app import Tier4App
+import pygame  # noqa: F401 - top-level import tells pygbag to preload the WASM pygame wheel
 
 
 async def main() -> None:
+    from roozerball.gui_tier4.app import Tier4App
     app = Tier4App(quality="medium")
     await app.mainloop_async()
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
