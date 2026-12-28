@@ -348,6 +348,18 @@ func load_game(path: String = "") -> void:
 	_enqueue({"action": "load_game", "path": path})
 
 
+func export_log() -> void:
+	_enqueue({"action": "export_log"})
+
+
+func toggle_dirty_play() -> void:
+	_enqueue({"action": "toggle_dirty_play"})
+
+
+func manual_substitute(on_field_name: String, bench_name: String = "") -> void:
+	_enqueue({"action": "manual_substitute", "on_field": on_field_name, "bench": bench_name})
+
+
 func new_game(
 	home_name: String = "Wombats",
 	visitor_name: String = "Dropbears",

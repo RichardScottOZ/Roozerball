@@ -8,6 +8,8 @@
 extends CanvasLayer
 
 signal auto_play_toggled(enabled: bool)
+signal sub_requested
+signal mute_toggled
 
 var _root: Control = null
 var _scoreboard_label: Label = null
@@ -20,8 +22,14 @@ var _decision_label: Label = null
 var _shoot_btn: Button = null
 var _hold_btn: Button = null
 var _skip_move_btn: Button = null
+var _swoop_btn: Button = null
+var _skip_swoop_btn: Button = null
+var _escalate_btn: Button = null
+var _no_escalate_btn: Button = null
 var _auto_btn: Button = null
 var _undo_btn: Button = null
+var _dirty_btn: Button = null
+var _mute_btn: Button = null
 var _mode_btn: Button = null
 var _ai_btn: Button = null
 var _bridge_status_label: Label = null
@@ -59,7 +67,7 @@ func _build_ui() -> void:
 	add_child(_root)
 
 	# ── Top-left: Phase + Action Toolbar ─────────────────────────────
-	var top_left := _make_anchored_panel(0.0, 0.0, 0.0, 0.0, 12, 12, 540, 118)
+	var top_left := _make_anchored_panel(0.0, 0.0, 0.0, 0.0, 12, 12, 620, 122)
 	var tl_vbox := VBoxContainer.new()
 	tl_vbox.add_theme_constant_override("separation", 6)
 	top_left.add_child(tl_vbox)
@@ -80,7 +88,9 @@ func _build_ui() -> void:
 	_undo_btn = _make_btn("Undo", func(): GameBridge.undo())
 	var save_btn := _make_btn("Save", func(): GameBridge.save_game())
 	var load_btn := _make_btn("Load", func(): GameBridge.load_game())
-	for b in [step_btn, turn_btn, _auto_btn, _undo_btn, save_btn, load_btn]:
+	var export_btn := _make_btn("Export Log", func(): GameBridge.export_log())
+	_mute_btn = _make_btn("SFX: ON", func(): mute_toggled.emit())
+	for b in [step_btn, turn_btn, _auto_btn, _undo_btn, save_btn, load_btn, export_btn, _mute_btn]:
 		row1.add_child(b)
 
 	var row2 := HBoxContainer.new()
@@ -89,8 +99,10 @@ func _build_ui() -> void:
 
 	_mode_btn = _make_btn(_mode_labels[_modes[_mode_idx]], _cycle_mode)
 	_ai_btn = _make_btn(_ai_labels[_ais[_ai_idx]], _cycle_ai)
+	_dirty_btn = _make_btn("Dirty: OFF", func(): GameBridge.toggle_dirty_play())
+	var sub_btn := _make_btn("Sub Best", func(): sub_requested.emit())
 	var new_btn := _make_btn("New Match", _start_configured_match)
-	for b in [_mode_btn, _ai_btn, new_btn]:
+	for b in [_mode_btn, _ai_btn, _dirty_btn, sub_btn, new_btn]:
 		row2.add_child(b)
 
 	# ── Top-centre: Scoreboard ───────────────────────────────────────
@@ -118,9 +130,12 @@ func _build_ui() -> void:
 	_shoot_btn = _make_btn("Shoot!", func(): GameBridge.submit_decision({"action": "shoot"}))
 	_hold_btn = _make_btn("Hold Ball", func(): GameBridge.submit_decision({"action": "hold"}))
 	_skip_move_btn = _make_btn("Hold Position", func(): GameBridge.submit_decision({"skip": true}))
-	dec_hbox.add_child(_shoot_btn)
-	dec_hbox.add_child(_hold_btn)
-	dec_hbox.add_child(_skip_move_btn)
+	_swoop_btn = _make_btn("Swoop Target!", func(): GameBridge.submit_decision({"option_index": 0}))
+	_skip_swoop_btn = _make_btn("Skip Swoop", func(): GameBridge.submit_decision({"skip": true}))
+	_escalate_btn = _make_btn("Lock Man-to-Man", func(): GameBridge.submit_decision({"escalate": true}))
+	_no_escalate_btn = _make_btn("Skate Clear", func(): GameBridge.submit_decision({"escalate": false}))
+	for db in [_shoot_btn, _hold_btn, _skip_move_btn, _swoop_btn, _skip_swoop_btn, _escalate_btn, _no_escalate_btn]:
+		dec_hbox.add_child(db)
 
 	# ── Bottom-left: Scrolling Game Log ──────────────────────────────
 	var log_panel := _make_anchored_panel(0.0, 1.0, 0.0, 1.0, 12, -360, 520, -12)
@@ -168,7 +183,8 @@ func _build_ui() -> void:
 	ctrl_lbl.text = (
 		"[LMB] Select figure / pick move square\n"
 		+ "[Space] Next Phase   [T] Play Turn   [A] Auto\n"
-		+ "[Ctrl+Z/Y] Undo/Redo   [Ctrl+S/O] Save/Load\n"
+		+ "[X] Dirty Play   [B] Sub Selected   [M] Mute SFX\n"
+		+ "[Ctrl+E] Export Log   [Ctrl+Z/Y] Undo/Redo\n"
 		+ "[1-5] Cameras   [RMB/MMB drag] Orbit/tilt"
 	)
 	ctrl_lbl.add_theme_font_size_override("font_size", 13)
@@ -213,6 +229,23 @@ func _on_state_updated(state: Dictionary) -> void:
 	_update_decision_banner(state)
 	if _undo_btn:
 		_undo_btn.disabled = not bool(state.get("can_undo", false))
+	if _dirty_btn:
+		_dirty_btn.text = "Dirty: ON" if bool(state.get("human_dirty_play", false)) else "Dirty: OFF"
+	if state.has("exported_log_path"):
+		show_toast("Exported full log: " + str(state["exported_log_path"]))
+	elif state.has("sub_message"):
+		show_toast(str(state["sub_message"]))
+
+
+func show_toast(msg: String) -> void:
+	if _bridge_status_label:
+		_bridge_status_label.add_theme_color_override("font_color", Color(0.35, 0.95, 0.65))
+		_bridge_status_label.text = msg
+
+
+func set_muted(is_muted: bool) -> void:
+	if _mute_btn:
+		_mute_btn.text = "SFX: OFF" if is_muted else "SFX: ON"
 
 
 func _update_scoreboard(state: Dictionary) -> void:
@@ -254,20 +287,33 @@ func _update_decision_banner(state: Dictionary) -> void:
 		_decision_panel.visible = false
 		return
 	_decision_panel.visible = true
+	for db in [_shoot_btn, _hold_btn, _skip_move_btn, _swoop_btn, _skip_swoop_btn, _escalate_btn, _no_escalate_btn]:
+		if db:
+			db.visible = false
 	var dtype := str(pending.get("type", ""))
 	var fig := str(pending.get("figure", ""))
 	if dtype == "movement":
 		var n_opts: int = (pending.get("options", []) as Array).size()
 		_decision_label.text = "Your Move: %s — click one of %d highlighted track squares" % [fig, n_opts]
-		_shoot_btn.visible = false
-		_hold_btn.visible = false
 		_skip_move_btn.visible = true
 	elif dtype == "scoring":
 		var tgt := int(pending.get("target", 7))
 		_decision_label.text = "Scoring Chance: %s (need 2d6 <= %d)" % [fig, tgt]
 		_shoot_btn.visible = true
 		_hold_btn.visible = true
-		_skip_move_btn.visible = false
+	elif dtype == "swoop_target":
+		var opts: Array = pending.get("options", [])
+		var first_tgt := str(opts[0].get("target", "Opponent")) if opts.size() > 0 else "Opponent"
+		_decision_label.text = "Swoop Chance: %s (+2 COM, swooper falls)" % fig
+		_swoop_btn.text = "Swoop %s!" % first_tgt
+		_swoop_btn.visible = true
+		_skip_swoop_btn.visible = true
+	elif dtype == "escalate_m2m":
+		var w := str(pending.get("winner", "Winner"))
+		var l := str(pending.get("loser", "Opponent"))
+		_decision_label.text = "Marginal Brawl (%s vs %s): Lock Man-to-Man?" % [w, l]
+		_escalate_btn.visible = true
+		_no_escalate_btn.visible = true
 
 
 func set_selected_figure(fig: Dictionary) -> void:

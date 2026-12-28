@@ -76,6 +76,7 @@ class GodotBridge:
             visitor_controller=AIController.from_spec(visitor_ai),
             human_sides=human_sides,
             interactive_mode=interactive,
+            tactical_prompts=interactive,
         )
 
     # ── command dispatch ─────────────────────────────────────────────
@@ -140,6 +141,36 @@ class GodotBridge:
             elif action == "match_stats":
                 extra["match_stats"] = self.game.match_stats()
 
+            elif action == "export_log":
+                dir_arg = cmd.get("directory")
+                out_path = self.game.export_match_log(directory=dir_arg if dir_arg else None)
+                extra["exported_log_path"] = str(out_path)
+
+            elif action == "toggle_dirty_play":
+                extra["human_dirty_play"] = self.game.toggle_human_dirty_play()
+
+            elif action == "manual_substitute":
+                on_name = str(cmd.get("on_field", ""))
+                sub_name = str(cmd.get("bench", ""))
+                on_fig = next((f for f in self.game.all_figures() if f.name == on_name), None)
+                if on_fig is None:
+                    extra["sub_ok"] = False
+                    extra["sub_message"] = f"Select an on-track figure first ({on_name!r} not found)."
+                else:
+                    cands = self.game.available_bench_subs_for(on_fig)
+                    bench_fig = (
+                        next((c for c in cands if c.name == sub_name), None)
+                        if sub_name
+                        else (cands[0] if cands else None)
+                    )
+                    if bench_fig is None:
+                        extra["sub_ok"] = False
+                        extra["sub_message"] = f"No rested matching bench substitute available for {on_fig.name}."
+                    else:
+                        ok, msg = self.game.manual_substitute(on_fig, bench_fig)
+                        extra["sub_ok"] = ok
+                        extra["sub_message"] = msg
+
             elif action == "new_game":
                 home = cmd.get("home", "Wombats")
                 visitor = cmd.get("visitor", "Dropbears")
@@ -191,6 +222,7 @@ class GodotBridge:
         snap["winner"] = self.game.match_result() if self.game.game_over else None
         snap["can_undo"] = self.game.can_undo
         snap["can_redo"] = self.game.can_redo
+        snap["human_dirty_play"] = getattr(self.game, "human_dirty_play", False)
         snap["pending_decision"] = self.game.pending_decision
 
         snap["scores"] = {
@@ -205,7 +237,7 @@ class GodotBridge:
             "home": [self._serialise_figure(f) for f in self.game.home_team.penalty_box],
             "visitor": [self._serialise_figure(f) for f in self.game.visitor_team.penalty_box],
         }
-        snap["log"] = list(self.game.log[-60:])
+        snap["log"] = list(self.game.log)
         snap["events"] = [e.to_dict() for e in self.game.events[-25:]]
         if self.game.game_over:
             snap["match_stats"] = self.game.match_stats()

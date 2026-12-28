@@ -322,6 +322,8 @@ def game_to_dict(game: "Game", *, include_rng: bool = True) -> Dict[str, Any]:
         "packs_enabled": game.packs_enabled,
         "stretcher_bearers_enabled": game.stretcher_bearers_enabled,
         "interactive_mode": getattr(game, "interactive_mode", False),
+        "tactical_prompts": getattr(game, "tactical_prompts", False),
+        "human_dirty_play": getattr(game, "human_dirty_play", False),
         "human_sides": [s.value for s in game.human_sides],
         "home_controller": _controller_spec(game.home_controller),
         "visitor_controller": _controller_spec(game.visitor_controller),
@@ -376,6 +378,8 @@ def restore_game_from_dict(game: "Game", data: Dict[str, Any]) -> "Game":
     game.packs_enabled = data.get("packs_enabled", False)
     game.stretcher_bearers_enabled = data.get("stretcher_bearers_enabled", False)
     game.interactive_mode = data.get("interactive_mode", False)
+    game.tactical_prompts = data.get("tactical_prompts", False)
+    game.human_dirty_play = data.get("human_dirty_play", False)
     game.human_sides = {TeamSide(v) for v in data.get("human_sides", ["home"])}
     game.home_controller = AIController.from_spec(data.get("home_controller", "normal:balanced"))
     game.visitor_controller = AIController.from_spec(data.get("visitor_controller", "normal:balanced"))

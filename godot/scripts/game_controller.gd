@@ -7,6 +7,7 @@ const BallVisualScript = preload("res://scripts/ball_visual.gd")
 const CameraRigScript = preload("res://scripts/camera_rig.gd")
 const StadiumAtmosphereScript = preload("res://scripts/stadium_atmosphere.gd")
 const HudScript = preload("res://scripts/hud.gd")
+const SoundFXScript = preload("res://scripts/sound_fx.gd")
 
 var arena: Node3D = null
 var figures: Node3D = null
@@ -14,6 +15,7 @@ var ball: Node3D = null
 var camera_rig: Node3D = null
 var hud: CanvasLayer = null
 var atmosphere: Node3D = null
+var sound_fx: Node = null
 
 var auto_play := false
 var _auto_timer: Timer = null
@@ -55,6 +57,14 @@ func _ready() -> void:
 	add_child(hud)
 	if hud.has_signal("auto_play_toggled"):
 		hud.auto_play_toggled.connect(_set_auto_play)
+	if hud.has_signal("sub_requested"):
+		hud.sub_requested.connect(_request_selected_sub)
+	if hud.has_signal("mute_toggled"):
+		hud.mute_toggled.connect(_toggle_mute)
+
+	sound_fx = SoundFXScript.new()
+	sound_fx.name = "SoundFX"
+	add_child(sound_fx)
 
 	_auto_timer = Timer.new()
 	_auto_timer.wait_time = AUTO_INTERVAL
@@ -126,6 +136,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			GameBridge.save_game()
 		elif ke.keycode == KEY_O and ke.ctrl_pressed:
 			GameBridge.load_game()
+		elif ke.keycode == KEY_E and ke.ctrl_pressed:
+			GameBridge.export_log()
+		elif ke.keycode == KEY_X and not ke.ctrl_pressed:
+			GameBridge.toggle_dirty_play()
+		elif ke.keycode == KEY_B and not ke.ctrl_pressed:
+			_request_selected_sub()
+		elif ke.keycode == KEY_M and not ke.ctrl_pressed:
+			_toggle_mute()
 		elif ke.keycode == KEY_ESCAPE and not _pending_decision.is_empty():
 			if str(_pending_decision.get("type", "")) == "movement":
 				GameBridge.submit_decision({"skip": true})
@@ -220,11 +238,30 @@ func _on_state_updated(state: Dictionary) -> void:
 
 	if state.has("phase_result"):
 		var pr: Dictionary = state["phase_result"]
+		if sound_fx != null:
+			if pr.has("phases"):
+				for sub_pr in pr["phases"]:
+					if typeof(sub_pr) == TYPE_DICTIONARY:
+						sound_fx.play_for_phase_result(sub_pr)
+			else:
+				sound_fx.play_for_phase_result(pr)
 		if pr.has("messages"):
 			for msg in pr["messages"]:
 				if ">>> GOAL!" in str(msg) or "GOAL!" in str(msg):
 					_flash_goal_effect()
 					break
+
+
+func _request_selected_sub() -> void:
+	GameBridge.manual_substitute(_selected_figure_name)
+
+
+func _toggle_mute() -> void:
+	if sound_fx == null:
+		return
+	var is_muted: bool = bool(sound_fx.toggle_mute())
+	if hud and hud.has_method("set_muted"):
+		hud.set_muted(is_muted)
 
 
 func _on_game_over(_winner: String) -> void:

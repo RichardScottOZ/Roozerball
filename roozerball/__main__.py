@@ -20,7 +20,22 @@ def main() -> None:
     parser.add_argument(
         "--season",
         action="store_true",
-        help="Launch interactive League / Season Mode (v0.7)",
+        help="Launch interactive CLI League / Season Mode (or press L in the GUI for Graphical Season Mode)",
+    )
+    parser.add_argument(
+        "--host",
+        nargs="?",
+        const=8765,
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="Host an online/LAN 2-player match on PORT (default: 8765) and join as Home (v1.1)",
+    )
+    parser.add_argument(
+        "--join",
+        default=None,
+        metavar="HOST[:PORT]",
+        help="Join an online/LAN 2-player match at HOST[:PORT] (default port: 8765) (v1.1)",
     )
     args = parser.parse_args()
 
@@ -31,7 +46,7 @@ def main() -> None:
     if not args.tk:
         try:
             from roozerball.gui_tier4.app import launch
-            launch(quality=args.quality)
+            launch(quality=args.quality, host_port=args.host, join_addr=args.join)
             return
         except ImportError:
             pass

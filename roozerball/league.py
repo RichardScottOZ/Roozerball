@@ -17,10 +17,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from roozerball.engine import rng
-from roozerball.engine.constants import FigureStatus, TeamSide
+from roozerball.engine.constants import (
+    FigureStatus,
+    MAX_BIKERS,
+    MAX_CATCHERS,
+    MAX_SKATERS,
+    STAT_MAX,
+    TeamSide,
+)
 from roozerball.engine.controllers import AIController
 from roozerball.engine.game import Game
-from roozerball.engine.season import Season
+from roozerball.engine.season import MIN_GAMES_FOR_PROGRESSION, Season
 from roozerball.engine.team import Team
 
 DEFAULT_LEAGUE_TEAMS: Tuple[str, ...] = (
@@ -78,6 +85,7 @@ class LeagueManager:
     team_names: List[str] = field(default_factory=lambda: list(DEFAULT_LEAGUE_TEAMS))
     seed: Optional[int] = None
     time_compression: bool = False
+    user_team: Optional[str] = None
 
     def __post_init__(self) -> None:
         if len(self.team_names) < 2 or len(self.team_names) % 2 != 0:
@@ -155,6 +163,15 @@ class LeagueManager:
         self.results: List[MatchSummary] = []
         self.champion: Optional[str] = None
         self.progression_log: List[str] = []
+        if self.user_team is None or self.user_team not in self.teams_by_name:
+            self.user_team = self.team_names[0] if self.team_names else None
+        self.custom_starters: Dict[str, List[str]] = {
+            tname: [f.name for f in team.active_figures]
+            for tname, team in self.teams_by_name.items()
+        }
+        self.pending_upgrades: Dict[str, Dict[str, int]] = {tname: {} for tname in self.team_names}
+        self._offseason_prepared: bool = False
+        self._playoff_finalists: Optional[Tuple[str, str]] = None
 
     def _build_10_game_schedule(self) -> List[List[Tuple[str, str]]]:
         """Circle-method round-robin (N-1 rounds) + rivalry rematch round to reach 10 games."""
@@ -228,7 +245,323 @@ class LeagueManager:
         """Run Rule H13 end-of-season stat progression once and record the upgrades."""
         if not self.progression_log:
             self.progression_log = self.season.apply_stat_progression()
+            self._offseason_prepared = True
         return list(self.progression_log)
+
+    # ------------------------------------------------------------------
+    # Interactive Franchise / Graphical Season Mode API (v0.9+)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _role_group(fig: Any) -> str:
+        if fig.is_skater:
+            return "skater"
+        if fig.is_catcher:
+            return "catcher"
+        return "biker"
+
+    def swap_lineup_players(self, team_name: str, player_a: str, player_b: str) -> Tuple[bool, str]:
+        """Swap a Starter and Bench Sub of the same role group (skater/catcher/biker)."""
+        team = self.teams_by_name.get(team_name)
+        if team is None:
+            return False, f"Unknown team {team_name}"
+        by_name = {f.name: f for f in team.roster}
+        fa, fb = by_name.get(player_a), by_name.get(player_b)
+        if fa is None or fb is None:
+            return False, "Player not found on roster."
+        if fa.status == FigureStatus.DEAD or fb.status == FigureStatus.DEAD:
+            return False, "Cannot place a deceased figure in the active lineup."
+        if self._role_group(fa) != self._role_group(fb):
+            return False, f"Must swap matching role groups ({self._role_group(fa)} vs {self._role_group(fb)})."
+
+        starters = list(self.custom_starters.get(team_name, [f.name for f in team.active_figures]))
+        a_in, b_in = (player_a in starters), (player_b in starters)
+        if a_in == b_in:
+            return False, "Select one Starter and one Sub to swap."
+        if a_in:
+            starters[starters.index(player_a)] = player_b
+        else:
+            starters[starters.index(player_b)] = player_a
+        self.custom_starters[team_name] = starters
+
+        # Reflect immediately on source team active_figures / bench
+        st_set = set(starters)
+        team.active_figures = [f for f in team.roster if f.name in st_set]
+        team.bench = [f for f in team.roster if f.name not in st_set]
+        for f in team.roster:
+            f.is_on_field = f.name in st_set
+        return True, f"Swapped {player_a} <-> {player_b} in {team_name} starting lineup."
+
+    def next_round_pairings(self) -> Tuple[str, List[Tuple[str, str]]]:
+        """Return (stage_name, [(home, visitor), ...]) for the next unplayed round or playoff stage."""
+        if self.current_round < len(self.schedule):
+            return ("regular", list(self.schedule[self.current_round]))
+        if self.champion is not None:
+            return ("offseason", [])
+        sf_played = [m for m in self.results if m.stage == "semifinal"]
+        gf_played = [m for m in self.results if m.stage == "grand_final"]
+        seeds = self.season.determine_playoffs()
+        if len(seeds) >= 4 and not sf_played:
+            return ("semifinal", [(seeds[0], seeds[3]), (seeds[1], seeds[2])])
+        if not gf_played:
+            if self._playoff_finalists is not None:
+                return ("grand_final", [self._playoff_finalists])
+            if len(seeds) >= 2:
+                return ("grand_final", [(seeds[0], seeds[1])])
+        return ("offseason", [])
+
+    def start_live_round_for_team(self, human_team: str) -> Optional[Dict[str, Any]]:
+        """Sim other games in the upcoming stage and return a live playable Game dict for *human_team*.
+
+        If *human_team* is not participating in the current playoff stage, sims that stage automatically
+        and returns ``None``.
+        """
+        stage, pairings = self.next_round_pairings()
+        if not pairings:
+            return None
+
+        if stage == "regular":
+            round_num = self.current_round + 1
+            self.current_round += 1
+            allow_draw = True
+        elif stage == "semifinal":
+            round_num = len(self.schedule) + 1
+            allow_draw = False
+        else:
+            round_num = len(self.schedule) + 2
+            allow_draw = False
+
+        live_ctx: Optional[Dict[str, Any]] = None
+        stage_summaries: List[MatchSummary] = []
+
+        for h_name, v_name in pairings:
+            if human_team in (h_name, v_name) and live_ctx is None:
+                human_side = TeamSide.HOME if h_name == human_team else TeamSide.VISITOR
+                game = Game(
+                    home_name=h_name,
+                    visitor_name=v_name,
+                    home_controller=AIController.from_spec(self.ai_by_name[h_name]),
+                    visitor_controller=AIController.from_spec(self.ai_by_name[v_name]),
+                    human_sides={human_side},
+                    interactive_mode=True,
+                    tactical_prompts=True,
+                )
+                if self.time_compression:
+                    game.set_time_compression(True)
+                self._prepare_team_for_match(self.teams_by_name[h_name], game.home_team, TeamSide.HOME)
+                self._prepare_team_for_match(self.teams_by_name[v_name], game.visitor_team, TeamSide.VISITOR)
+                game._reset_field("Franchise fixture kickoff")
+                game.init_figure_stats()
+                live_ctx = {
+                    "game": game,
+                    "home_name": h_name,
+                    "visitor_name": v_name,
+                    "human_team": human_team,
+                    "human_side": human_side,
+                    "round_number": round_num,
+                    "stage": stage,
+                    "allow_draw": allow_draw,
+                    "overtime": False,
+                }
+            else:
+                summary = self._play_fixture(h_name, v_name, round_num, stage=stage, allow_draw=allow_draw)
+                stage_summaries.append(summary)
+                self.results.append(summary)
+
+        if live_ctx is None:
+            self._update_playoff_bracket_after_stage(stage)
+        return live_ctx
+
+    def finalize_live_fixture(self, ctx: Dict[str, Any]) -> MatchSummary:
+        """Record a completed live Franchise match back into League standings & player stats."""
+        game: Game = ctx["game"]
+        h_name: str = ctx["home_name"]
+        v_name: str = ctx["visitor_name"]
+        stage: str = ctx["stage"]
+        round_num: int = ctx["round_number"]
+        allow_draw: bool = ctx["allow_draw"]
+        overtime: bool = bool(ctx.get("overtime", False))
+
+        if not allow_draw and game.home_team.score == game.visitor_team.score:
+            overtime = True
+            game.home_team.add_score(1)
+
+        mstats = game.match_stats()
+        h_score, v_score = game.home_team.score, game.visitor_team.score
+        home_src = self.teams_by_name[h_name]
+        vis_src = self.teams_by_name[v_name]
+
+        self._record_post_match_analytics(home_src, mstats["home"], mstats["visitor"], mstats["players"]["home"], stage)
+        self._record_post_match_analytics(vis_src, mstats["visitor"], mstats["home"], mstats["players"]["visitor"], stage)
+
+        if stage == "regular":
+            self.season.records[h_name].record_game(h_score, v_score)
+            self.season.records[v_name].record_game(v_score, h_score)
+
+        self.season.between_games(home_src)
+        self.season.between_games(vis_src)
+
+        summary = MatchSummary(
+            round_number=round_num,
+            home_name=h_name,
+            visitor_name=v_name,
+            home_score=h_score,
+            visitor_score=v_score,
+            stage=stage,
+            overtime=overtime,
+            home_shots=mstats["home"]["shots"],
+            visitor_shots=mstats["visitor"]["shots"],
+            home_penalties=mstats["home"]["penalties"],
+            visitor_penalties=mstats["visitor"]["penalties"],
+        )
+        self.results.append(summary)
+        self._update_playoff_bracket_after_stage(stage)
+        return summary
+
+    def _update_playoff_bracket_after_stage(self, stage: str) -> None:
+        if stage == "semifinal":
+            sfs = [m for m in self.results if m.stage == "semifinal"]
+            if len(sfs) >= 2:
+                w1 = sfs[0].home_name if sfs[0].home_score > sfs[0].visitor_score else sfs[0].visitor_name
+                w2 = sfs[1].home_name if sfs[1].home_score > sfs[1].visitor_score else sfs[1].visitor_name
+                self._playoff_finalists = (w1, w2)
+        elif stage == "grand_final":
+            gfs = [m for m in self.results if m.stage == "grand_final"]
+            if gfs:
+                gf = gfs[-1]
+                self.champion = gf.home_name if gf.home_score > gf.visitor_score else gf.visitor_name
+
+    def prepare_interactive_offseason(self, human_team: Optional[str] = None) -> Dict[str, int]:
+        """Award AI H13 stat progressions automatically and queue human_team points for manual choice."""
+        if self._offseason_prepared:
+            return dict(self.pending_upgrades.get(human_team or "", {}))
+        self._offseason_prepared = True
+
+        all_points: List[Tuple[str, str, int]] = []
+        for tname, rec in self.season.records.items():
+            for fname, pts in rec.figure_points.items():
+                all_points.append((tname, fname, pts))
+        points_leader = max(all_points, key=lambda x: x[2]) if all_points else None
+
+        for tname, team in self.teams_by_name.items():
+            rec = self.season.records[tname]
+            for fig in team.roster:
+                if fig.status == FigureStatus.DEAD:
+                    continue
+                if rec.figure_games.get(fig.name, 0) < MIN_GAMES_FOR_PROGRESSION:
+                    continue
+                awards = 2 if (points_leader and points_leader[0] == tname and points_leader[1] == fig.name) else 1
+                if tname == human_team:
+                    self.pending_upgrades[tname][fig.name] = awards
+                else:
+                    for _ in range(awards):
+                        self._auto_upgrade_one_stat(tname, fig)
+
+        return dict(self.pending_upgrades.get(human_team or "", {}))
+
+    def _auto_upgrade_one_stat(self, team_name: str, fig: Any) -> Optional[str]:
+        candidates = [
+            ("skill", fig.base_skill, STAT_MAX["skill"]),
+            ("combat", fig.base_combat, STAT_MAX["combat"]),
+            ("toughness", fig.base_toughness, STAT_MAX["toughness"]),
+        ]
+        avail = [(s, val) for s, val, cap in candidates if val < cap]
+        if not avail:
+            return None
+        chosen = min(avail, key=lambda item: item[1])[0]
+        ok, msg = self.spend_player_upgrade(team_name, fig.name, chosen, _from_pool=False)
+        return msg if ok else None
+
+    def spend_player_upgrade(
+        self,
+        team_name: str,
+        fig_name: str,
+        stat: str,
+        *,
+        _from_pool: bool = True,
+    ) -> Tuple[bool, str]:
+        """Spend 1 H13 upgrade point on 'skill', 'combat', or 'toughness' for *fig_name*."""
+        if stat not in ("skill", "combat", "toughness"):
+            return False, f"Invalid upgrade stat {stat}"
+        team = self.teams_by_name.get(team_name)
+        if team is None:
+            return False, "Unknown team"
+        fig = next((f for f in team.roster if f.name == fig_name), None)
+        if fig is None:
+            return False, "Unknown figure"
+        if _from_pool and self.pending_upgrades.get(team_name, {}).get(fig_name, 0) <= 0:
+            return False, f"No pending H13 upgrade points for {fig_name}"
+
+        attr = f"base_{stat}"
+        cur = getattr(fig, attr)
+        cap = STAT_MAX[stat]
+        if cur >= cap:
+            return False, f"{fig_name}'s {stat} is already at max ({cap})."
+
+        setattr(fig, attr, cur + 1)
+        if _from_pool:
+            self.pending_upgrades[team_name][fig_name] -= 1
+            if self.pending_upgrades[team_name][fig_name] <= 0:
+                del self.pending_upgrades[team_name][fig_name]
+        msg = f"{fig_name}: +1 {stat} (now {cur + 1})"
+        self.progression_log.append(msg)
+        return True, msg
+
+    def start_next_season(self) -> List[str]:
+        """Auto-spend any remaining H13 upgrades and advance the League to Season N+1 (Rule H14)."""
+        for tname, pend in list(self.pending_upgrades.items()):
+            team = self.teams_by_name[tname]
+            for fname, count in list(pend.items()):
+                fig = next((f for f in team.roster if f.name == fname), None)
+                if fig is not None:
+                    for _ in range(count):
+                        self._auto_upgrade_one_stat(tname, fig)
+            self.pending_upgrades[tname].clear()
+
+        msgs = self.season.advance_to_next_season()
+        self.schedule = self._build_10_game_schedule()
+        self.current_round = 0
+        self.results.clear()
+        self.champion = None
+        self.progression_log.clear()
+        self._offseason_prepared = False
+        self._playoff_finalists = None
+
+        for name, team in self.teams_by_name.items():
+            for k in self.team_season_stats[name]:
+                self.team_season_stats[name][k] = 0
+            pdict: Dict[str, Dict[str, Any]] = {}
+            st_set = set(self.custom_starters.get(name, []))
+            for fig in team.roster:
+                pdict[fig.name] = {
+                    "team": name,
+                    "name": fig.name,
+                    "type": fig.figure_type.value,
+                    "origin_role": "Starter" if fig.name in st_set else "Sub",
+                    "initial_rating": fig.overall_rating,
+                    "initial_stats": (
+                        _fig_speed_display(fig),
+                        fig.base_skill,
+                        fig.base_combat,
+                        fig.base_toughness,
+                    ),
+                    "gp": 0,
+                    "gs": 0,
+                    "regular_gp": 0,
+                    "minutes": 0,
+                    "sub_ins": 0,
+                    "rests": 0,
+                    "goals": 0,
+                    "shots": 0,
+                    "catches": 0,
+                    "handoffs": 0,
+                    "swoops": 0,
+                    "penalties": 0,
+                    "pim": 0,
+                    "games_missed": 0,
+                }
+            self.player_season_stats[name] = pdict
+        return msgs
 
     def _play_fixture(
         self,
@@ -340,6 +673,32 @@ class LeagueManager:
         match_team.injured_out.clear()
         match_team.score = 0
         match_team.select_starting_lineup()
+
+        # Respect user/manager custom starting lineup choices where healthy & legal (5/2/3)
+        preferred = set(self.custom_starters.get(source.name, []))
+        if preferred:
+            avail_by_name = {f.name: f for f in available}
+            chosen_sk = [avail_by_name[n] for n in preferred if n in avail_by_name and avail_by_name[n].is_skater]
+            chosen_ct = [avail_by_name[n] for n in preferred if n in avail_by_name and avail_by_name[n].is_catcher]
+            chosen_bk = [avail_by_name[n] for n in preferred if n in avail_by_name and avail_by_name[n].is_biker]
+
+            def _top_up(cur: List[Any], pool_pred: Any, limit: int) -> List[Any]:
+                used = {id(x) for x in cur}
+                rest = sorted(
+                    (f for f in available if pool_pred(f) and id(f) not in used),
+                    key=lambda f: (f.overall_rating, f.base_skill),
+                    reverse=True,
+                )
+                return (cur + rest)[:limit]
+
+            skaters = _top_up(chosen_sk[:MAX_SKATERS], lambda f: f.is_skater, MAX_SKATERS)
+            catchers = _top_up(chosen_ct[:MAX_CATCHERS], lambda f: f.is_catcher, MAX_CATCHERS)
+            bikers = _top_up(chosen_bk[:MAX_BIKERS], lambda f: f.is_biker, MAX_BIKERS)
+            match_team.active_figures = skaters + catchers + bikers
+            active_ids = {id(x) for x in match_team.active_figures}
+            for f in match_team.roster:
+                f.is_on_field = id(f) in active_ids
+            match_team.bench = [f for f in match_team.roster if id(f) not in active_ids]
 
     def _record_post_match_analytics(
         self,

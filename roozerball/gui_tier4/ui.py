@@ -100,11 +100,11 @@ def _font(size: int, bold: bool = False) -> pygame.font.Font:
     return _font_cache[key]
 
 
-def _mono(size: int) -> pygame.font.Font:
-    key = ("mono", size, False)
+def _mono(size: int, bold: bool = False) -> pygame.font.Font:
+    key = ("mono", size, bold)
     if key not in _font_cache:
         _font_cache[key] = pygame.font.SysFont(
-            "couriernew,courier,monospace", size,
+            "couriernew,courier,monospace", size, bold=bold,
         )
     return _font_cache[key]
 
@@ -587,7 +587,7 @@ class ControlBar:
         self.buttons.clear()
         x = 10
         for label, callback in actions.items():
-            w = max(80, _font(FONT_SIZE_BODY).size(label)[0] + 18)
+            w = max(58, _font(FONT_SIZE_BODY).size(label)[0] + 14)
             self.buttons.append(
                 Button(pygame.Rect(x, 12, w, BUTTON_HEIGHT), label, callback)
             )
@@ -1177,18 +1177,23 @@ class GameOverDialog(DialogBase):
 
 
 class MessageDialog(DialogBase):
-    """Simple message box."""
+    """Multi-line message box."""
 
     def __init__(self, title: str, message: str) -> None:
-        super().__init__(380, 150)
+        self._lines = message.splitlines() or [message]
+        max_len = max((len(line) for line in self._lines), default=30)
+        w = max(420, min(760, 44 + max_len * 7))
+        h = max(160, 108 + len(self._lines) * 20)
+        super().__init__(w, h)
         self._title = title
         self._message = message
         self.buttons = [
             Button(
                 pygame.Rect(
                     self.rect.x + self.width // 2 - 50,
-                    self.rect.y + self.height - 50,
-                    100, 34,
+                    self.rect.y + self.height - 46,
+                    100,
+                    32,
                 ),
                 "OK",
                 self._close,
@@ -1202,6 +1207,130 @@ class MessageDialog(DialogBase):
         font = _font(FONT_SIZE_HEADER, bold=True)
         title = font.render(self._title, True, TEXT_ACCENT)
         surface.blit(title, (self.rect.x + 20, self.rect.y + 14))
-        font = _font(FONT_SIZE_BODY)
-        txt = font.render(self._message, True, TEXT_PRIMARY)
-        surface.blit(txt, (self.rect.x + 20, self.rect.y + 50))
+        body = _font(FONT_SIZE_BODY)
+        y = self.rect.y + 48
+        for line in self._lines:
+            txt = body.render(line, True, TEXT_PRIMARY)
+            surface.blit(txt, (self.rect.x + 20, y))
+            y += 20
+
+
+class TacticalChoiceDialog(DialogBase):
+    """Non-blocking tactical combat choice dialog (Swoop target or M2M escalation, v0.95+)."""
+
+    def __init__(self, decision: Dict[str, Any]) -> None:
+        self.decision = decision
+        self.choice_payload: Dict[str, Any] = {}
+        dtype = str(decision.get("type", ""))
+        opts = list(decision.get("options", []))
+
+        if dtype == "swoop_target":
+            h = max(210, 130 + len(opts) * 38)
+            super().__init__(500, h)
+            self._header = f"Swoop Opportunity — {decision.get('figure', '')}"
+            self._subtitle = "Swooping gives +2 Combat from above, but the swooper always falls (Rule G37):"
+            y = self.rect.y + 82
+            self.buttons = []
+            for opt in opts:
+                tname = str(opt["target"])
+                tag = " [FOUL!]" if opt.get("is_foul") else (" [BALL!]" if opt.get("has_ball") else "")
+                lbl = f"Swoop {tname} ({opt.get('type', '')}, COM {opt.get('combat', '?')}){tag}"
+                self.buttons.append(
+                    Button(
+                        pygame.Rect(self.rect.x + 26, y, self.width - 52, 30),
+                        lbl,
+                        lambda tn=tname: self._pick({"target": tn}),
+                    )
+                )
+                y += 36
+            self.buttons.append(
+                Button(
+                    pygame.Rect(self.rect.x + self.width // 2 - 80, self.rect.y + self.height - 46, 160, 32),
+                    "Skip Swoop (Stay Up)",
+                    lambda: self._pick({"skip": True}),
+                )
+            )
+        else:
+            super().__init__(480, 210)
+            wname = str(decision.get("winner", "Winner"))
+            lname = str(decision.get("loser", "Opponent"))
+            self._header = "Marginal Brawl Victory — Escalate? (Rule G16)"
+            self._subtitle = f"{wname} won a Marginal brawl over {lname}. Lock into Man-to-Man grapple?"
+            self.buttons = [
+                Button(
+                    pygame.Rect(self.rect.x + 36, self.rect.y + self.height - 52, 190, 34),
+                    "Lock Man-to-Man",
+                    lambda: self._pick({"escalate": True}),
+                ),
+                Button(
+                    pygame.Rect(self.rect.x + self.width - 226, self.rect.y + self.height - 52, 190, 34),
+                    "Skate Clear",
+                    lambda: self._pick({"escalate": False}),
+                ),
+            ]
+
+    def _pick(self, payload: Dict[str, Any]) -> None:
+        self.choice_payload = payload
+        self.done = True
+
+    def _draw_content(self, surface: pygame.Surface) -> None:
+        fh = _font(FONT_SIZE_HEADER, bold=True)
+        fb = _font(FONT_SIZE_BODY)
+        surface.blit(fh.render(self._header, True, TEXT_ACCENT), (self.rect.x + 20, self.rect.y + 14))
+        surface.blit(fb.render(self._subtitle[:74], True, TEXT_PRIMARY), (self.rect.x + 20, self.rect.y + 46))
+
+
+class BenchSubDialog(DialogBase):
+    """Mid-match tactical bench substitution picker (v0.95+)."""
+
+    def __init__(self, on_field_fig: Any, candidates: List[Any]) -> None:
+        h = max(210, 125 + len(candidates) * 36)
+        super().__init__(500, h)
+        self.on_field_fig = on_field_fig
+        self.selected_sub: Optional[Any] = None
+        self.buttons = []
+        y = self.rect.y + 76
+        for cand in candidates:
+            lbl = (
+                f"{cand.name} ({cand.figure_type.value}, RTG {cand.overall_rating} | "
+                f"SKL {cand.base_skill} COM {cand.base_combat} TGH {cand.base_toughness})"
+            )
+            self.buttons.append(
+                Button(
+                    pygame.Rect(self.rect.x + 24, y, self.width - 48, 30),
+                    lbl,
+                    lambda c=cand: self._choose(c),
+                )
+            )
+            y += 35
+        self.buttons.append(
+            Button(
+                pygame.Rect(self.rect.x + self.width // 2 - 60, self.rect.y + self.height - 44, 120, 30),
+                "Cancel",
+                self._cancel,
+            )
+        )
+
+    def _choose(self, cand: Any) -> None:
+        self.selected_sub = cand
+        self.done = True
+
+    def _cancel(self) -> None:
+        self.selected_sub = None
+        self.done = True
+
+    def _draw_content(self, surface: pygame.Surface) -> None:
+        fh = _font(FONT_SIZE_HEADER, bold=True)
+        fb = _font(FONT_SIZE_BODY)
+        surface.blit(
+            fh.render(f"Substitute Off: {self.on_field_fig.name}", True, TEXT_ACCENT),
+            (self.rect.x + 20, self.rect.y + 14),
+        )
+        surface.blit(
+            fb.render(
+                f"Current RTG {self.on_field_fig.effective_rating} (Endurance left: {self.on_field_fig.endurance_remaining}m) — pick replacement:",
+                True,
+                TEXT_PRIMARY,
+            ),
+            (self.rect.x + 20, self.rect.y + 44),
+        )

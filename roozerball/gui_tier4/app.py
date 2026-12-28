@@ -25,6 +25,7 @@ import pygame
 from roozerball.engine.constants import TeamSide
 from roozerball.engine.controllers import AIController
 from roozerball.engine.game import Game
+from roozerball.engine.persistence import GameEvent, restore_game_from_dict
 from roozerball.gui_tier4.constants import (
     BG_COLOR,
     FPS,
@@ -38,16 +39,20 @@ from roozerball.gui_tier4.constants import (
     WINDOW_WIDTH,
 )
 from roozerball.gui_tier4.renderer import BoardRenderer, _slot_center, _square_center
+from roozerball.gui_tier4.season_ui import SeasonHubOverlay
 from roozerball.gui_tier4.ui import (
+    BenchSubDialog,
     ControlBar,
     GameOverDialog,
     MessageDialog,
     NewMatchDialog,
     ScoringDialog,
     SidePanel,
+    TacticalChoiceDialog,
     TeamGenDialog,
     clear_dice_log,
 )
+from roozerball.league import LeagueManager
 
 def _default_quicksave_path() -> Path:
     try:
@@ -64,9 +69,15 @@ QUICKSAVE_PATH = _default_quicksave_path()
 class Tier4App:
     """Unified Desktop & Web UI for Roozerball with Low / Medium / High presets."""
 
-    def __init__(self, game: Optional[Game] = None, quality: str = "high") -> None:
+    def __init__(
+        self,
+        game: Optional[Game] = None,
+        quality: str = "high",
+        net_client: Optional[Any] = None,
+        embedded_server: Optional[Any] = None,
+    ) -> None:
         pygame.init()
-        pygame.display.set_caption(f"{WINDOW_TITLE} (v0.8)")
+        pygame.display.set_caption(f"{WINDOW_TITLE} (v1.1)")
         if sys.platform == "emscripten":
             _flags = 0
         else:
@@ -87,6 +98,13 @@ class Tier4App:
         self.panel = SidePanel()
         self.control_bar = ControlBar()
         self._active_dialog: Optional[Any] = None
+        self._season_hub: Optional[SeasonHubOverlay] = None
+        self._league: Optional[LeagueManager] = None
+        self._live_league_ctx: Optional[Dict[str, Any]] = None
+        self._net_client: Optional[Any] = net_client
+        self._embedded_server: Optional[Any] = embedded_server
+        if self._net_client is not None:
+            self.game_mode = "Online (connecting...)"
 
         # Audio hook (wired automatically in v0.7 if roozerball.audio is present)
         self.audio: Optional[Any] = None
@@ -108,15 +126,18 @@ class Tier4App:
         clear_dice_log()
 
         self.control_bar.build({
-            "New Match": self.new_match_dialog,
+            "New": self.new_match_dialog,
+            "Season": self.toggle_season_hub,
             "Next Phase": self.next_phase,
             "Play Turn": self.play_turn,
             "Undo": self.undo_step,
-            "Export Log": self.export_log,
+            "Sub": self.open_bench_sub_dialog,
+            "Dirty": self.toggle_dirty_play,
+            "Log": self.export_log,
             "Sprites": self.toggle_sprites,
             "Quality": self.cycle_quality,
             "Grab Tow": self._start_tow_attach,
-            "Release Tow": self._start_tow_detach,
+            "Drop Tow": self._start_tow_detach,
         })
         self._refresh_banner()
 
@@ -138,6 +159,7 @@ class Tier4App:
             visitor_controller=AIController.from_spec(ai_spec),
             human_sides=human_sides,
             interactive_mode=interactive,
+            tactical_prompts=interactive,
         )
 
     # ------------------------------------------------------------------
@@ -145,24 +167,36 @@ class Tier4App:
     # ------------------------------------------------------------------
 
     def mainloop(self) -> None:
-        while self.running:
-            dt_ms = self.clock.tick(FPS)
-            self._handle_events()
-            self._update(dt_ms)
-            self._draw()
-            pygame.display.flip()
-        pygame.quit()
+        try:
+            while self.running:
+                dt_ms = self.clock.tick(FPS)
+                self._handle_events()
+                self._update(dt_ms)
+                self._draw()
+                pygame.display.flip()
+        finally:
+            self._shutdown_network()
+            pygame.quit()
 
     async def mainloop_async(self) -> None:
         """Async main loop for pygbag / browser WebAssembly builds."""
-        while self.running:
-            dt_ms = self.clock.tick(FPS)
-            self._handle_events()
-            self._update(dt_ms)
-            self._draw()
-            pygame.display.flip()
-            await asyncio.sleep(0)
-        pygame.quit()
+        try:
+            while self.running:
+                dt_ms = self.clock.tick(FPS)
+                self._handle_events()
+                self._update(dt_ms)
+                self._draw()
+                pygame.display.flip()
+                await asyncio.sleep(0)
+        finally:
+            self._shutdown_network()
+            pygame.quit()
+
+    def _shutdown_network(self) -> None:
+        if self._net_client is not None:
+            self._net_client.close()
+        if self._embedded_server is not None:
+            self._embedded_server.stop()
 
     # ------------------------------------------------------------------
     # Events (fixed pan & single-step mousewheel zoom!)
@@ -180,6 +214,10 @@ class Tier4App:
                     dlg = self._active_dialog
                     self._active_dialog = None
                     self._on_dialog_closed(dlg)
+                continue
+
+            if self._season_hub is not None:
+                self._season_hub.handle_event(event)
                 continue
 
             if event.type == pygame.MOUSEMOTION:
@@ -212,14 +250,20 @@ class Tier4App:
         # Non-blocking pending movement decision click!
         pending = self.game.pending_decision
         if pending is not None and pending.get("type") == "movement":
+            if self._net_client is not None and pending.get("team") != self._net_client.role:
+                return
             sq = self.renderer.move_option_at(pos[0], pos[1])
             if sq is not None:
-                old_scores = dict(self.game.snapshot()["scores"])
-                res = self.game.submit_decision({
+                choice = {
                     "sector": sq.sector_index,
                     "ring": sq.ring.name.lower(),
                     "position": sq.position,
-                })
+                }
+                if self._net_client is not None:
+                    self._net_client.send({"action": "submit_decision", "choice": choice})
+                    return
+                old_scores = dict(self.game.snapshot()["scores"])
+                res = self.game.submit_decision(choice)
                 self._invalidate_move_cache()
                 self._trigger_phase_effects(res, old_scores)
                 self._sync_pending_prompt()
@@ -271,6 +315,10 @@ class Tier4App:
         if event.key == pygame.K_ESCAPE:
             pending = self.game.pending_decision
             if pending is not None and pending.get("type") == "movement":
+                if self._net_client is not None:
+                    if pending.get("team") == self._net_client.role:
+                        self._net_client.send({"action": "submit_decision", "choice": {"skip": True}})
+                    return
                 res = self.game.submit_decision({"skip": True})
                 self._invalidate_move_cache()
                 self._trigger_phase_effects(res, dict(self.game.snapshot()["scores"]))
@@ -294,6 +342,12 @@ class Tier4App:
             self.toggle_sprites()
         elif event.key == pygame.K_q:
             self.cycle_quality()
+        elif event.key == pygame.K_l:
+            self.toggle_season_hub()
+        elif event.key == pygame.K_b:
+            self.open_bench_sub_dialog()
+        elif event.key == pygame.K_x:
+            self.toggle_dirty_play()
         elif event.key == pygame.K_g:
             self._cycle_game_mode()
         elif event.key == pygame.K_d:
@@ -333,8 +387,10 @@ class Tier4App:
         ai_name = AI_PRESETS[self.ai_index].split(":")[0].upper()
         q = self.renderer.post_processor.quality.upper()
         style = "8-BIT" if self.renderer.retro_sprites else "TOKENS"
+        dirty = "DIRTY:ON" if getattr(self.game, "human_dirty_play", False) else "DIRTY:OFF"
+        fran = f" | S{self._league.season.season_number}" if self._live_league_ctx and self._league else ""
         self.control_bar.set_interaction(
-            f"{self.game_mode} | AI: {ai_name}[D] | Mode[G] | {style}[V] | GFX:{q}[Q] | Log[Ctrl+E]"
+            f"{self.game_mode}{fran} | AI:{ai_name}[D] | {dirty}[X] | Sub[B] | Season[L] | {style}[V] | {q}[Q]"
         )
 
     # ------------------------------------------------------------------
@@ -353,9 +409,39 @@ class Tier4App:
         return self._move_cache_opts
 
     def _update(self, dt_ms: float) -> None:
+        self._poll_network()
         self.renderer.update(dt_ms, self.game)
         self.control_bar.update_state(self.game, self.game_mode)
         self._emit_movement_particles()
+
+    def _poll_network(self) -> None:
+        if self._net_client is None:
+            return
+        for pkt in self._net_client.poll():
+            ptype = pkt.get("type")
+            if ptype in ("welcome", "state"):
+                old_scores = dict(self.game.snapshot()["scores"])
+                restore_game_from_dict(self.game, pkt["state"])
+                self.game.pending_decision = pkt.get("pending_decision")
+                role = self._net_client.role.upper()
+                peers = len(pkt.get("players_connected", {}))
+                self.game_mode = f"Online ({role}, {peers}P)"
+                self._invalidate_move_cache()
+                self.panel.reset_log_scroll()
+                if pkt.get("messages") or pkt.get("events"):
+                    class _NetRes:
+                        messages = pkt.get("messages", [])
+                        events = [GameEvent(**e) for e in pkt.get("events", []) if isinstance(e, dict)]
+                    self._trigger_phase_effects(_NetRes(), old_scores)
+                self._sync_pending_prompt()
+                self._check_game_over()
+            elif ptype == "roster":
+                role = self._net_client.role.upper()
+                peers = len(pkt.get("players_connected", {}))
+                self.game_mode = f"Online ({role}, {peers}P)"
+                self._refresh_banner()
+            elif ptype == "error":
+                self.control_bar.set_interaction(f"Net: {pkt.get('error', '')}")
 
     def _emit_movement_particles(self) -> None:
         for fig in self.game.all_figures():
@@ -394,6 +480,9 @@ class Tier4App:
         self.panel.draw(self.screen, self.game, active_fig, self.game_mode)
         self.control_bar.draw(self.screen)
 
+        if self._season_hub is not None:
+            self._season_hub.draw(self.screen)
+
         if self._active_dialog is not None:
             self._active_dialog.draw(self.screen)
 
@@ -405,6 +494,7 @@ class Tier4App:
         if isinstance(dialog, NewMatchDialog):
             if dialog.result_mode is None:
                 return
+            self._live_league_ctx = None
             self.game_mode = dialog.result_mode
             self.game = self._create_game(dialog.result_home_name, dialog.result_visitor_name)
             self._game_over_handled = False
@@ -415,12 +505,43 @@ class Tier4App:
             self.renderer.camera.reset()
             self._refresh_banner()
         elif isinstance(dialog, ScoringDialog):
+            if self._net_client is not None:
+                self._net_client.send({"action": "submit_decision", "choice": {"shoot": bool(dialog.result)}})
+                return
             old_scores = dict(self.game.snapshot()["scores"])
             res = self.game.submit_decision({"shoot": bool(dialog.result)})
             self._invalidate_move_cache()
             self._trigger_phase_effects(res, old_scores)
             self._sync_pending_prompt()
             self._check_game_over()
+        elif isinstance(dialog, TacticalChoiceDialog):
+            if self._net_client is not None:
+                self._net_client.send({"action": "submit_decision", "choice": dialog.choice_payload})
+                return
+            old_scores = dict(self.game.snapshot()["scores"])
+            res = self.game.submit_decision(dialog.choice_payload)
+            self._invalidate_move_cache()
+            self._trigger_phase_effects(res, old_scores)
+            self._sync_pending_prompt()
+            self._check_game_over()
+        elif isinstance(dialog, BenchSubDialog):
+            if dialog.selected_sub is not None:
+                if self._net_client is not None:
+                    self._net_client.send({
+                        "action": "manual_substitute",
+                        "on_field": dialog.on_field_fig.name,
+                        "bench": dialog.selected_sub.name,
+                    })
+                    return
+                ok, msg = self.game.manual_substitute(dialog.on_field_fig, dialog.selected_sub)
+                self._invalidate_move_cache()
+                if ok:
+                    self.selected_figure = dialog.selected_sub
+                self.control_bar.set_interaction(msg)
+        elif isinstance(dialog, MessageDialog) and self._live_league_ctx is not None and self.game.game_over:
+            # Return to Season Hub after reviewing post-match box score!
+            self._live_league_ctx = None
+            self.open_season_hub()
         elif isinstance(dialog, TeamGenDialog):
             if dialog.result_team is not None:
                 self.game.home_team.roster = dialog.result_team.roster
@@ -436,6 +557,12 @@ class Tier4App:
         if pending is None:
             self._refresh_banner()
             return
+        if self._net_client is not None and pending.get("team") != self._net_client.role:
+            other = str(pending.get("team", "opponent")).upper()
+            self.control_bar.set_interaction(
+                f"[ONLINE - YOU ARE {self._net_client.role.upper()}] Waiting for {other} ({pending.get('type')})..."
+            )
+            return
         if pending.get("type") == "movement":
             fig_name = pending.get("figure", "Figure")
             team_lbl = str(pending.get("team", "home")).upper()
@@ -450,6 +577,84 @@ class Tier4App:
             shooter = next((f for f in self.game.all_figures() if f.name == fig_name), None)
             if shooter is not None:
                 self._active_dialog = ScoringDialog(shooter, pending.get("modifiers", []))
+        elif pending.get("type") in ("swoop_target", "escalate_m2m"):
+            self._active_dialog = TacticalChoiceDialog(pending)
+
+    # ------------------------------------------------------------------
+    # Franchise / Season Hub & Human Tactical Controls (v0.9 + v0.95)
+    # ------------------------------------------------------------------
+
+    def toggle_season_hub(self) -> None:
+        if self._season_hub is not None:
+            self._season_hub = None
+            self._refresh_banner()
+        else:
+            self.open_season_hub()
+
+    def open_season_hub(self) -> None:
+        if self._league is None:
+            self._league = LeagueManager(user_team="Wombats")
+        self._season_hub = SeasonHubOverlay(
+            self._league,
+            on_start_live_match=self._start_franchise_live_match,
+            on_close=self.toggle_season_hub,
+        )
+
+    def _start_franchise_live_match(self, ctx: Dict[str, Any]) -> None:
+        self._live_league_ctx = ctx
+        self._season_hub = None
+        self.game_mode = MODE_HVC
+        self.game = ctx["game"]
+        self._game_over_handled = False
+        self.selected_figure = None
+        self._prev_figure_positions.clear()
+        self._invalidate_move_cache()
+        clear_dice_log()
+        self.renderer.camera.reset()
+        self.control_bar.set_interaction(
+            f"FRANCHISE R{ctx['round_number']} ({ctx['stage'].upper()}): "
+            f"Playing as {ctx['human_team']} — press Next Phase [N] or Play Turn [P]!"
+        )
+
+    def toggle_dirty_play(self) -> None:
+        if self._net_client is not None:
+            self._net_client.send({"action": "toggle_dirty_play"})
+            return
+        if not self.game.human_sides:
+            self._active_dialog = MessageDialog(
+                "Dirty Play [X]",
+                "Switch to Human vs Computer or Hot-Seat [G] (or launch a Franchise Match [L])\n"
+                "to toggle human dirty play / opportunistic fouls.",
+            )
+            return
+        on = self.game.toggle_human_dirty_play()
+        state = "ON (cheap-shots, biker hits & ball-weapon enabled — watch the Referee!)" if on else "OFF (clean play)"
+        self.control_bar.set_interaction(f"Human Dirty Play: {state}")
+
+    def open_bench_sub_dialog(self) -> None:
+        if not self.game.human_sides:
+            self._active_dialog = MessageDialog(
+                "Tactical Substitution [B]",
+                "Switch to Human vs Computer or Hot-Seat [G] to make manual bench substitutions.",
+            )
+            return
+        fig = self.selected_figure
+        if fig is None or not getattr(fig, "is_on_field", False) or not self.game.is_human_side(fig.team):
+            self._active_dialog = MessageDialog(
+                "Tactical Substitution [B]",
+                "Click one of your on-track figures first, then press Sub [B]\n"
+                "to swap them with a rested bench substitute of the same role!",
+            )
+            return
+        cands = self.game.available_bench_subs_for(fig)
+        if not cands:
+            self._active_dialog = MessageDialog(
+                "No Ready Substitute",
+                f"No rested bench substitute is currently available for {fig.name}\n"
+                "(or this figure is carrying the ball / towed / fallen / grappling).",
+            )
+            return
+        self._active_dialog = BenchSubDialog(fig, cands)
 
     # ------------------------------------------------------------------
     # Game actions
@@ -487,6 +692,9 @@ class Tier4App:
         if self.game.pending_decision is not None:
             self._sync_pending_prompt()
             return
+        if self._net_client is not None:
+            self._net_client.send({"action": "advance_phase"})
+            return
         old_scores = dict(self.game.snapshot()["scores"])
         result = self.game.advance_phase()
         self.panel.reset_log_scroll()
@@ -501,6 +709,9 @@ class Tier4App:
             return
         if self.game.pending_decision is not None:
             self._sync_pending_prompt()
+            return
+        if self._net_client is not None:
+            self._net_client.send({"action": "play_turn"})
             return
         old_scores = dict(self.game.snapshot()["scores"])
         results = self.game.play_turn()
@@ -541,6 +752,10 @@ class Tier4App:
     def _check_game_over(self) -> None:
         if self.game.game_over and not self._game_over_handled:
             self._game_over_handled = True
+            if self._live_league_ctx is not None and self._league is not None:
+                self._league.finalize_live_fixture(self._live_league_ctx)
+                if self._league.champion is not None:
+                    self._league.prepare_interactive_offseason(self._league.user_team)
             saved_log = self.export_log()
             self._show_game_over_if_needed(saved_log)
 
@@ -613,9 +828,27 @@ class Tier4App:
             self._refresh_banner()
 
 
-def launch(quality: str = "high") -> None:
+def launch(
+    quality: str = "high",
+    host_port: Optional[int] = None,
+    join_addr: Optional[str] = None,
+) -> None:
     """Entry point for ``python -m roozerball.gui_tier4`` (and console script ``roozerball``)."""
-    app = Tier4App(quality=quality)
+    embedded_srv = None
+    net_cli = None
+    if host_port is not None:
+        from roozerball.net import EmbeddedServerThread, RoozerballNetClient
+        embedded_srv = EmbeddedServerThread(host="0.0.0.0", port=host_port)
+        actual_port = embedded_srv.start()
+        net_cli = RoozerballNetClient("127.0.0.1", actual_port, preferred_role="home")
+        net_cli.connect()
+    elif join_addr is not None:
+        from roozerball.net import RoozerballNetClient, parse_host_port
+        h, p = parse_host_port(join_addr)
+        net_cli = RoozerballNetClient(h, p)
+        net_cli.connect()
+
+    app = Tier4App(quality=quality, net_client=net_cli, embedded_server=embedded_srv)
     app.mainloop()
 
 

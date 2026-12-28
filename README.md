@@ -1,8 +1,8 @@
 # Roozerball
 
-A fully-implemented Python engine (**v0.8.0**) with **8-bit pixel-art skaters & motorcycles** in the **Pygame-CE desktop & browser (`pygbag`) GUI**, **articulated 3D voxel skaters & motorcycles** in the **playable Godot 3D front-end**, **10-team League & Playoff Season Mode**, **procedural PCM audio**, and a **Tkinter fallback** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
+A fully-implemented Python engine (**v1.1.0**) with **8-bit pixel-art skaters & motorcycles** in the **Pygame-CE desktop & browser (`pygbag`) GUI**, **articulated 3D voxel skaters & motorcycles** in the **playable Godot 3D front-end**, **Graphical Season & Franchise Mode (`[L]`)**, **Online / LAN Two-Player Multiplayer (`--host` / `--join`)**, **procedural PCM audio** (2D & Godot 3D), and a **Tkinter fallback** for **Roozerball** — the over-the-top Australian full-contact roller-skating sport from J. P. Trostle's tabletop game (©2010). Teams of skaters, catchers, and motorcyclists battle on a circular inclined track to fire a steel ball through the opposing goal.
 
-The **Godot 3D front-end** delivers an interactive 3D arena experience with batched `MultiMesh` track & crowd geometry, 3D click-to-move/target controls, temperature-based glowing ball, stadium floodlights, multi-camera system (overhead / trackside / goal-cam), and a full HUD overlay — driven by the Python engine over a persistent `--stdio` JSON-lines pipe. The **Unified Pygame-CE GUI** consolidates Low / Medium / High graphics presets, procedural sound effects, two-player Hot-Seat, AI difficulty/profiles, Undo/Redo, JSON Save/Load, full uncut match-log export, and browser play via **`pygbag`**.
+The **Godot 3D front-end** delivers an interactive 3D arena experience with batched `MultiMesh` track & crowd geometry, articulated 3D voxel figures & bikes, procedural 16-bit PCM stereo sound effects, 3D click-to-move/target controls, swoop/escalation tactical prompts, temperature-based glowing ball, stadium floodlights, multi-camera system (overhead / trackside / goal-cam), full uncut log export (`Ctrl+E`), and a full HUD overlay — driven by the Python engine over a persistent `--stdio` JSON-lines pipe. The **Unified Pygame-CE GUI** consolidates Low / Medium / High graphics presets, 8-bit character sprites (`[V]`), interactive Franchise Hub (`[L]`), human Dirty Play (`[X]`) & mid-match Bench Substitutions (`[B]`), Online/LAN 2-Player & Hot-Seat play, AI difficulty/profiles, Undo/Redo, JSON Save/Load, full uncut match-log export, and browser play via **`pygbag`** (with automatic GitHub Pages deployment).
 
 ---
 
@@ -85,20 +85,40 @@ python -m roozerball --quality medium # Medium / Low presets (or press Q in-game
 python -m roozerball --tk             # Force zero-dependency Tkinter fallback
 ```
 
-### Browser / WebAssembly Build (`pygbag`)
+### Browser / WebAssembly Build (`pygbag`) & GitHub Pages Auto-Deploy (v1.0)
 
 Run Roozerball directly inside Chrome, Edge, or Firefox (or build a static bundle in `build/web/` for itch.io / GitHub Pages):
 
 ```bash
 pip install -e ".[web]"
-python -m pygbag .            # Starts local web server at http://localhost:8000
+python -m pygbag .            # Starts local web server at http://localhost:8000 (use localhost, not 127.0.0.1)
 python -m pygbag --build .    # Builds static web bundle in build/web/
 ```
 
-### 10-Team League & Playoff Season Mode (v0.7)
+Every push to `main` automatically runs tests, builds the WebAssembly bundle, and deploys to **GitHub Pages** via [`.github/workflows/deploy-web.yml`](.github/workflows/deploy-web.yml) (enable **Settings → Pages → Source: GitHub Actions** in your repository once to publish live).
+
+### Online & LAN Two-Player Multiplayer (v1.1)
+
+Play head-to-head across two computers (or two windows on the same machine) using the zero-dependency `asyncio` TCP + RFC 6455 WebSocket multiplayer server (`roozerball/net.py`):
 
 ```bash
-python -m roozerball --season                        # Interactive round-by-round season (press E anytime to export)
+# Option A: Host & play in one command (starts embedded server on port 8765 and joins as Home)
+python -m roozerball --host 8765
+
+# Opponent joins from another machine or second terminal (joins as Visitor)
+python -m roozerball --join 192.168.1.50:8765
+
+# Option B: Dedicated headless server (accepts both Desktop TCP JSON-lines and Browser WebSocket clients!)
+python -m roozerball.net --bind 0.0.0.0 --port 8765 --home Wombats --visitor Dropbears
+```
+
+### Graphical Franchise Mode & 10-Team League / Playoff Season Mode (v0.7–v0.9)
+
+- **In-Window Graphical Franchise Hub (`v0.9`)**: Click **Season** in the top bar (or press `L`) inside the Pygame/Web GUI to pick any of the 10 clubs, view live Standings / Leaders / Playoff brackets, click any Starter and Bench Sub on your 20-player roster to customize your starting lineup, click **Play My Match Live** (while AI fixtures sim in the background), spend earned **Rule H13 `+1` stat upgrades** (`+SKL`, `+COM`, `+TGH`) in the off-season, and advance into **Season 2+** (Rule H14).
+- **CLI / Batch League Runner**:
+
+```bash
+python -m roozerball --season                        # Interactive CLI round-by-round season (press E anytime to export)
 python -m roozerball.season_cli --sim-all --seed 42  # Simulate full 10-team season, playoffs & export team/player stats
 ```
 Exports four files into `logs/`:
@@ -134,14 +154,15 @@ The Python bridge (`roozerball/godot_bridge.py --stdio`) communicates over a per
 **Godot 3D controls:**
 | Key / Input | Action |
 |---|---|
-| `H` | Toggle **Human vs AI** / **AI vs AI** |
-| Left-click | Select human figure, then click green highlighted move/combat square |
-| `Enter` | Confirm / end current interactive step |
-| `Space` | Advance one phase |
-| `T` | Play a full turn (6 phases) |
-| `A` | Toggle auto-play mode |
-| `Ctrl+Z` | Undo last phase / decision |
-| `1` / `2` / `3` | Overhead / Trackside / Goal-cam cameras |
+| Left-click | Select figure / click highlighted 3D movement destination |
+| `Space` / `T` / `A` | Next Phase / Play Full Turn / Toggle Auto-Play |
+| `X` | Toggle **Human Dirty Play** (opportunistic cheap-shots, biker hits & ball-weapon) |
+| `B` | Substitute selected on-track figure with best rested bench player |
+| `M` | Mute / Unmute procedural 16-bit PCM stadium sound effects |
+| `Ctrl+E` | Export full uncut Match Log + 20-player Starter/Sub Box Score (`logs/`) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo phase or player decision |
+| `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
+| `1`–`5` | Overhead / Broadcast / Trackside / Follow / Goal-cam cameras |
 
 **3D features:**
 - Procedurally-generated circular banked track (12 sectors × 4 rings)
@@ -167,8 +188,10 @@ The Pygame window opens at 1500 × 900 px with all Tier 3 features plus procedur
 **Pygame-CE Keyboard shortcuts:**
 | Key | Action |
 |---|---|
-| `N` | Next Phase |
-| `P` | Play Turn |
+| `N` / `P` | Next Phase / Play Turn |
+| `L` | Open / Close **Graphical Season & Franchise Hub** (10-team league, 20-player lineup swapper, H13 upgrades) |
+| `B` | **Mid-Match Bench Substitution** for the currently selected on-track figure |
+| `X` | Toggle **Human Dirty Play** (opportunistic fouls + Referee detection risk) |
 | `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
 | `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
 | `V` | Toggle **8-Bit Pixel Characters & Bikes** vs **Classic Board Tokens** |
@@ -178,11 +201,9 @@ The Pygame window opens at 1500 × 900 px with all Tier 3 features plus procedur
 | `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
 | `Ctrl+E` | Export full uncut Match Log + 20-player Starter/Sub Box Score (`.txt`, `.json`, `_players.csv` in `logs/`, or browser download) |
 | `Ctrl+Shift+E` | Export standalone Match Stats (`.json` + `_players.csv`, downloads CSV in browser) |
-| `F` | Follow ball carrier (camera) |
-| `R` | Reset camera |
-| `I` | Toggle isometric perspective |
+| `F` / `R` / `I` | Follow ball carrier / Reset camera / Toggle isometric perspective |
 | `Esc` | Cancel current interaction / hold position |
-| Mouse wheel | Zoom in / out |
+| Mouse wheel | Zoom in / out (or scroll Replay Log when cursor is over right panel) |
 | Middle / Right-click drag | Pan the board |
 
 ### Tier 3 — Enhanced Pygame
@@ -196,8 +217,10 @@ The Pygame window opens at 1500 × 900 px with all Tier 2 features plus scene-gr
 **Pygame-CE Keyboard shortcuts:**
 | Key | Action |
 |---|---|
-| `N` | Next Phase |
-| `P` | Play Turn |
+| `N` / `P` | Next Phase / Play Turn |
+| `L` | Open / Close **Graphical Season & Franchise Hub** (10-team league, 20-player lineup swapper, H13 upgrades) |
+| `B` | **Mid-Match Bench Substitution** for the currently selected on-track figure |
+| `X` | Toggle **Human Dirty Play** (opportunistic fouls + Referee detection risk) |
 | `G` | Cycle Game Mode (Computer vs Computer / Human vs Computer / 2P Hot-Seat) |
 | `D` | Cycle AI Difficulty (`Easy` / `Normal` / `Hard`) |
 | `V` | Toggle **8-Bit Pixel Characters & Bikes** vs **Classic Board Tokens** |
@@ -207,11 +230,9 @@ The Pygame window opens at 1500 × 900 px with all Tier 2 features plus scene-gr
 | `Ctrl+S` / `Ctrl+O` | Quick-Save / Quick-Load JSON match state |
 | `Ctrl+E` | Export full uncut Match Log + 20-player Starter/Sub Box Score (`.txt`, `.json`, `_players.csv` in `logs/`, or browser download) |
 | `Ctrl+Shift+E` | Export standalone Match Stats (`.json` + `_players.csv`, downloads CSV in browser) |
-| `F` | Follow ball carrier (camera) |
-| `R` | Reset camera |
-| `I` | Toggle isometric perspective |
+| `F` / `R` / `I` | Follow ball carrier / Reset camera / Toggle isometric perspective |
 | `Esc` | Cancel current interaction / hold position |
-| Mouse wheel | Zoom in / out |
+| Mouse wheel | Zoom in / out (or scroll Replay Log when cursor is over right panel) |
 | Middle / Right-click drag | Pan the board |
 
 ### Tier 2 — Pygame (fallback)

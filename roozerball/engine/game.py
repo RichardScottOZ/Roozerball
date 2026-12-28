@@ -136,6 +136,8 @@ class Game:
         visitor_controller: Optional[Controller] = None,
         human_sides: Optional[set[TeamSide]] = None,
         interactive_mode: bool = False,
+        tactical_prompts: bool = False,
+        human_dirty_play: bool = False,
         undo_enabled: bool = True,
     ) -> None:
         # Deterministic replays: seeding happens before teams are generated
@@ -151,10 +153,13 @@ class Game:
         self.visitor_controller: Controller = visitor_controller or AIController()
         self.human_sides: set[TeamSide] = set(human_sides) if human_sides is not None else {TeamSide.HOME}
         self.interactive_mode = interactive_mode
+        self.tactical_prompts = tactical_prompts
+        self.human_dirty_play = human_dirty_play
         self.undo_enabled = undo_enabled
         self.pending_decision: Optional[Dict[str, Any]] = None
         self._interactive_cursor: Optional[Dict[str, Any]] = None
         self._interactive_shot_choice: Optional[bool] = None
+        self._combat_resume_state: Optional[Dict[str, Any]] = None
         self._decision_seq: int = 0
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
@@ -232,7 +237,66 @@ class Game:
         self._redo_stack.clear()
         self.pending_decision = None
         self._interactive_cursor = None
+        self._combat_resume_state = None
         self._log("Match ready.")
+
+    def toggle_human_dirty_play(self) -> bool:
+        """Toggle tactical foul/dirty-play aggression for human-controlled teams (v0.95+)."""
+        self.human_dirty_play = not self.human_dirty_play
+        return self.human_dirty_play
+
+    @staticmethod
+    def _role_group_for_sub(fig: Any) -> str:
+        if getattr(fig, "is_skater", False):
+            return "skater"
+        if getattr(fig, "is_catcher", False):
+            return "catcher"
+        return "biker"
+
+    def available_bench_subs_for(self, on_field_figure: Any) -> List[Any]:
+        """Return ready bench substitutes matching *on_field_figure*'s role group (Rule D14/B11)."""
+        if not getattr(on_field_figure, "is_on_field", False) or self._is_figure_busy(on_field_figure):
+            return []
+        team = self.team_for_side(on_field_figure.team)
+        role_grp = self._role_group_for_sub(on_field_figure)
+        ready = [
+            f for f in team.bench
+            if self._role_group_for_sub(f) == role_grp
+            and f.is_ready_to_return()
+            and f.status not in _PERMANENTLY_OUT
+            and not getattr(f, "is_ejected", False)
+        ]
+        ready.sort(key=lambda f: f.overall_rating, reverse=True)
+        return ready
+
+    def manual_substitute(self, on_field_figure: Any, bench_figure: Any) -> tuple[bool, str]:
+        """Swap an on-track figure with a chosen ready bench player mid-match (v0.95+)."""
+        if not getattr(on_field_figure, "is_on_field", False):
+            return False, f"{on_field_figure.name} is not currently on the track."
+        if self._is_figure_busy(on_field_figure):
+            return False, f"{on_field_figure.name} cannot sub off right now (carrying ball / towed / grappling / fallen)."
+        if on_field_figure.team != bench_figure.team:
+            return False, "Both figures must belong to the same team."
+        candidates = self.available_bench_subs_for(on_field_figure)
+        if bench_figure not in candidates:
+            return False, f"{bench_figure.name} is not an available matching bench substitute."
+        sq = self.board.find_square_of_figure(on_field_figure)
+        if sq is None:
+            return False, "Could not locate figure square on track."
+
+        self._push_undo_snapshot()
+        team = self.team_for_side(on_field_figure.team)
+        self._remove_from_board(on_field_figure)
+        team.substitute(on_field_figure, bench_figure)
+        if on_field_figure.endurance_used > 0:
+            on_field_figure.rest()
+        self._bump_fig_stat(on_field_figure, "rests")
+        self._bump_fig_stat(bench_figure, "sub_ins")
+        if not self.board.place_figure(bench_figure, sq.sector_index, sq.ring, sq.position) and not self._place_at_entry(bench_figure):
+            bench_figure.is_on_field = False
+        msg = f"Tactical sub: {bench_figure.name} comes on for {on_field_figure.name}."
+        self._log(msg)
+        return True, msg
 
     @staticmethod
     def _fig_stat_key(figure: Any) -> str:
@@ -803,18 +867,79 @@ class Game:
             self.last_phase_result = result
             return result
 
+        if dtype == "swoop_target":
+            if self._combat_resume_state is None:
+                self._combat_resume_state = {
+                    "swooped_squares": set(),
+                    "declined_swoopers": set(),
+                    "swoop_targets": {},
+                    "m2m_done": False,
+                    "assaults_done": False,
+                }
+            fig_name = pending["figure"]
+            if choice.get("skip") or choice.get("action") == "skip":
+                self._combat_resume_state["declined_swoopers"].add(fig_name)
+            else:
+                tgt = choice.get("target")
+                if tgt is None and "option_index" in choice:
+                    opts = pending.get("options", [])
+                    idx = int(choice["option_index"])
+                    if 0 <= idx < len(opts):
+                        tgt = opts[idx].get("target")
+                if tgt:
+                    self._combat_resume_state["swoop_targets"][fig_name] = str(tgt)
+                else:
+                    self._combat_resume_state["declined_swoopers"].add(fig_name)
+            self.pending_decision = None
+            result = self.execute_combat_phase(_resuming=True)
+            result.events = list(self.events[ev_start:])
+            self.last_phase_result = result
+            return result
+
+        if dtype == "escalate_m2m":
+            escalate = bool(choice.get("escalate", choice.get("action") == "escalate"))
+            step_msgs_m2m: List[str] = []
+            if escalate:
+                w_names = pending.get("winners", [pending.get("winner")])
+                l_names = pending.get("losers", [pending.get("loser")])
+                by_name = {f.name: f for f in self.all_figures()}
+                for wn, ln in zip(w_names, l_names):
+                    wf, lf = by_name.get(wn), by_name.get(ln)
+                    if wf is not None and lf is not None and wf.is_standing and lf.is_standing:
+                        wf.start_man_to_man(lf)
+                        lf.start_man_to_man(wf)
+                        msg = f"{wf.name} escalates to man-to-man with {lf.name}!"
+                        step_msgs_m2m.append(msg)
+                        self._log(msg)
+            self.pending_decision = None
+            result = self.execute_combat_phase(_resuming=True)
+            result.messages = step_msgs_m2m + result.messages
+            result.events = list(self.events[ev_start:])
+            self.last_phase_result = result
+            return result
+
         self.pending_decision = None
         return PhaseResult(self.current_phase or Phase.MOVEMENT, [])
 
-    def execute_combat_phase(self) -> PhaseResult:
+    def execute_combat_phase(self, *, _resuming: bool = False) -> PhaseResult:
         messages: List[str] = []
         if self.current_initiative_sector is None:
             messages.append("No initiative sector available.")
             self._record_messages(messages)
             return PhaseResult(Phase.COMBAT, messages)
 
-        # G37-G43: resolve swoops BEFORE regular brawls (across rings: swooper is one ring above target)
-        swooped_squares: set = set()
+        if not _resuming or self._combat_resume_state is None:
+            self._combat_resume_state = {
+                "swooped_squares": set(),
+                "declined_swoopers": set(),
+                "swoop_targets": {},
+                "m2m_done": False,
+                "assaults_done": False,
+            }
+        cstate = self._combat_resume_state
+        swooped_squares: set = cstate["swooped_squares"]
+        declined_swoopers: set = cstate["declined_swoopers"]
+        swoop_targets: Dict[str, str] = cstate["swoop_targets"]
         for sector_index in self.board.get_initiative_order(self.current_initiative_sector):
             sector = self.board.get_sector(sector_index)
             for square in self.board.squares_in_initiative_order(sector_index):
@@ -832,7 +957,7 @@ class Game:
                 for figure in list(square.figures_in_square()):
                     if not figure.can_fight or getattr(figure, 'opted_out_of_combat', False):
                         continue
-                    if getattr(figure, 'swooped_this_turn', False):
+                    if getattr(figure, 'swooped_this_turn', False) or figure.name in declined_swoopers:
                         continue
                     if getattr(figure, 'is_biker', False) or getattr(figure, 'is_towed', False):
                         continue
@@ -840,10 +965,16 @@ class Game:
                     if moved_from is None or moved_from.value <= square.ring.value:
                         continue  # G39: must have moved down at least 1 ring
                     # AI doesn't make its own ball carrier dive-tackle and auto-fall
-                    is_human_controlled = (
+                    is_human_cb = (
                         self.human_combat_target_callback is not None
                         and self.is_human_side(getattr(figure, 'team', None))
                     )
+                    is_human_prompt = (
+                        self.interactive_mode
+                        and self.tactical_prompts
+                        and self.is_human_side(getattr(figure, 'team', None))
+                    )
+                    is_human_controlled = is_human_cb or is_human_prompt
                     if figure.has_ball and not is_human_controlled:
                         continue
 
@@ -859,8 +990,7 @@ class Game:
                         if len(m2m_figures) >= 2 and any(
                             getattr(f, 'team', None) != getattr(figure, 'team', None) for f in m2m_figures
                         ):
-                            # Only swoop m2m pair if human chose it (avoids AI friendly fire)
-                            if is_human_controlled:
+                            if is_human_cb:
                                 chosen = self.human_combat_target_callback(figure, m2m_figures)
                                 if chosen is not None:
                                     messages.extend(
@@ -871,22 +1001,53 @@ class Game:
                             continue
 
                         ctrl = self.controller_for(figure.team)
+                        allow_biker_foul = (
+                            (is_human_controlled and self.human_dirty_play)
+                            or (not is_human_controlled and False)
+                        )
                         opponents = [
                             f for f in target_sq.figures_in_square()
                             if f is not figure
                             and getattr(f, 'team', None) != getattr(figure, 'team', None)
                             and getattr(f, 'is_standing', False)
                             and (
-                                is_human_controlled
+                                is_human_cb
+                                or allow_biker_foul
                                 or not getattr(f, 'is_biker', False)
-                                or ctrl.should_commit_foul(self, figure, f, "skater_attacks_biker")
+                                or (not is_human_controlled and ctrl.should_commit_foul(self, figure, f, "skater_attacks_biker"))
                             )
                         ]
                         if not opponents:
                             continue
 
+                        if is_human_prompt and figure.name not in swoop_targets:
+                            self._decision_seq += 1
+                            self.pending_decision = {
+                                "id": self._decision_seq,
+                                "type": "swoop_target",
+                                "team": figure.team.value,
+                                "figure": figure.name,
+                                "can_skip": True,
+                                "options": [
+                                    {
+                                        "index": idx,
+                                        "target": opp.name,
+                                        "type": opp.figure_type.value,
+                                        "combat": opp.combat,
+                                        "has_ball": getattr(opp, "has_ball", False),
+                                        "is_foul": getattr(opp, "is_biker", False),
+                                    }
+                                    for idx, opp in enumerate(opponents)
+                                ],
+                            }
+                            self._record_messages(messages)
+                            return PhaseResult(Phase.COMBAT, messages)
+
                         target = None
-                        if is_human_controlled:
+                        if figure.name in swoop_targets:
+                            wanted = swoop_targets.pop(figure.name)
+                            target = next((o for o in opponents if o.name == wanted), None)
+                        elif is_human_cb:
                             target = self.human_combat_target_callback(figure, opponents)
                         if target is None:
                             target = self.controller_for(figure.team).choose_combat_target(self, figure, opponents)
@@ -922,10 +1083,14 @@ class Game:
                         break
 
         # G21-G26: Resolve ongoing man-to-man grapples before regular brawls
-        messages.extend(self._resolve_man_to_man_phase())
+        if not cstate["m2m_done"]:
+            cstate["m2m_done"] = True
+            messages.extend(self._resolve_man_to_man_phase())
 
         # F20 / G27-G36: Resolve assaults against enemy-controlled squares
-        messages.extend(self._resolve_assaults_phase())
+        if not cstate["assaults_done"]:
+            cstate["assaults_done"] = True
+            messages.extend(self._resolve_assaults_phase())
 
         for sector_index in self.board.get_initiative_order(self.current_initiative_sector):
             for square in self.board.squares_in_initiative_order(sector_index):
@@ -963,15 +1128,14 @@ class Game:
                 # Rule B3: Outnumbered / aggressive ball carrier may swing the ball as a weapon (+2, foul risk)
                 for side_figs, opp_figs in ((attackers, defenders), (defenders, attackers)):
                     for bf in side_figs:
-                        if (
-                            getattr(bf, 'has_ball', False)
-                            and not self._is_actively_human_combat(bf.team)
-                            and len(side_figs) <= len(opp_figs)
-                            and self.controller_for(bf.team).should_commit_foul(
+                        if getattr(bf, 'has_ball', False) and len(side_figs) <= len(opp_figs):
+                            if self._is_actively_human_combat(bf.team):
+                                if self.human_dirty_play:
+                                    bf.use_ball_as_weapon = True
+                            elif self.controller_for(bf.team).should_commit_foul(
                                 self, bf, opp_figs[0], "ball_as_weapon"
-                            )
-                        ):
-                            bf.use_ball_as_weapon = True
+                            ):
+                                bf.use_ball_as_weapon = True
 
                 outcome = resolve_brawl(attackers, defenders, board=self.board)
                 if outcome.winner_side == 'attacker':
@@ -989,6 +1153,9 @@ class Game:
                 messages.extend(self._apply_combat_penalties(outcome))
                 messages.extend(self._handle_dropped_balls(square))
                 messages.extend(self._apply_brawl_aftermath(attackers, defenders, square, outcome))
+                if self.pending_decision is not None:
+                    self._record_messages(messages)
+                    return PhaseResult(Phase.COMBAT, messages)
 
                 # E22-E26: check if any biker was involved
                 for figure in attackers + defenders:
@@ -1002,6 +1169,7 @@ class Game:
 
         # Rules B6/B10, G55-G56: Occasional tactical fouls (cheap-shot on fallen opponent or hitting enemy biker)
         messages.extend(self._resolve_opportunistic_fouls_phase())
+        self._combat_resume_state = None
 
         self._record_messages(messages)
         return PhaseResult(Phase.COMBAT, messages)
@@ -2621,8 +2789,10 @@ class Game:
                         or not attacker.can_fight
                         or getattr(attacker, 'has_ball', False)
                         or getattr(attacker, 'opted_out_of_combat', False)
-                        or self._is_actively_human_combat(attacker.team)
                     ):
+                        continue
+                    is_human_atk = self._is_actively_human_combat(attacker.team)
+                    if is_human_atk and not self.human_dirty_play:
                         continue
                     is_atk_biker = getattr(attacker, 'is_biker', False)
                     if is_atk_biker and getattr(attacker, 'feet_down', False):
@@ -2636,18 +2806,18 @@ class Game:
                         if is_atk_biker:
                             # Rule B7: Biker clotheslining an opposing standing skater/catcher
                             if not getattr(opp, 'is_biker', False) and opp.is_standing:
-                                if ctrl.should_commit_foul(self, attacker, opp, "biker_attacks"):
+                                if is_human_atk or ctrl.should_commit_foul(self, attacker, opp, "biker_attacks"):
                                     foul_target = opp
                                     foul_type = "biker_attacks"
                                     break
                         else:
                             if getattr(opp, 'is_biker', False) and opp.is_standing:
-                                if ctrl.should_commit_foul(self, attacker, opp, "skater_attacks_biker"):
+                                if is_human_atk or ctrl.should_commit_foul(self, attacker, opp, "skater_attacks_biker"):
                                     foul_target = opp
                                     foul_type = "skater_attacks_biker"
                                     break
                             elif getattr(opp, 'is_fallen', False):
-                                if ctrl.should_commit_foul(self, attacker, opp, "attack_fallen"):
+                                if is_human_atk or ctrl.should_commit_foul(self, attacker, opp, "attack_fallen"):
                                     foul_target = opp
                                     foul_type = "attack_fallen"
                                     break
@@ -3134,6 +3304,18 @@ class Game:
 
         if outcome.brawl_result == CombatResult.MARGINAL and standing_winners and standing_losers:
             w_side = standing_winners[0].team
+            if self.interactive_mode and self.tactical_prompts and self.is_human_side(w_side):
+                self._decision_seq += 1
+                self.pending_decision = {
+                    "id": self._decision_seq,
+                    "type": "escalate_m2m",
+                    "team": w_side.value,
+                    "winner": standing_winners[0].name,
+                    "loser": standing_losers[0].name,
+                    "winners": [w.name for w in standing_winners],
+                    "losers": [l.name for l in standing_losers],
+                }
+                return messages
             if self.human_escalate_callback is not None and self.is_human_side(w_side):
                 escalate = bool(self.human_escalate_callback(standing_winners[0], standing_losers[0]))
             else:
